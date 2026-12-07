@@ -63,6 +63,11 @@ Set these in `conf/sonar.properties`:
 | `chillcode.mutation.storage` | `/opt/sonarqube/mutation-reports` | Where the upload API stores reports. The measure computer always reads the default path, so moving it stops measures being published. |
 | `chillcode.mutation.maxReportSize` | `52428800` (50 MB) | Largest decompressed upload, in bytes. |
 | `chillcode.mutation.retention.prDays` | `14` | Read, but nothing runs the pull-request report cleanup yet, so it has no effect. |
+| `chillcode.ci.handoff.storage` | `/opt/sonarqube/mutation-reports/@ci-handoff` | Root of the CI handoff files. The default sits on the mutation volume; `@` never occurs in a mutation project directory, so the two cannot collide. |
+| `chillcode.ci.handoff.maxFileSize` | `33554432` (32 MiB) | Largest handoff file, in bytes. Larger uploads are cut off while streaming and answered 413. |
+| `chillcode.ci.handoff.maxFilesPerCommit` | `50` | Most live files per project and commit; one more is answered 413. Replacing a file needs no free slot. |
+| `chillcode.ci.handoff.maxBytesPerCommit` | `268435456` (256 MiB) | Most live bytes per project and commit; an upload that would pass it is answered 413. |
+| `chillcode.ci.handoff.ttlHours` | `48` | Hours a handoff file lives. Expired files are invisible at once and deleted by the sweep that runs on every upload. |
 
 ## CI upload
 
@@ -170,6 +175,31 @@ MUTATION_UPLOAD_TOKEN="$MUTATION_UPLOAD_TOKEN" ./scripts/upload-mutation-report.
 
 The helper sends the commit as a `commit` query parameter, which the server ignores. When `CI`, `SONAR_TOKEN` and `sonar-scanner` are all present it also runs a SonarScanner analysis of the current directory, passing `sonar.chillcode.mutation*` properties the plugin does not read; the measures come from the stored report either way.
 
+## CI handoff (CI-Ablage)
+
+A CI stage that cannot mount the build's shared volume (for example a Windows exec runner) hands files such as coverage reports to a later stage of the same build through the plugin. Files are kept per project and commit and removed after the TTL (`chillcode.ci.handoff.ttlHours`, 48 hours by default); they are opaque bytes, stored and returned unchanged.
+
+Authentication is the build's own SonarQube token (`SONAR_TOKEN`): every handoff action requires the SonarQube permission **Execute Analysis** on the named project, the permission an analysis already needs. There is no extra token. Without a valid login the answer is 401, without Execute Analysis on that project 403. The plugin asks SonarQube itself (`batch/project`, the scanner's own bootstrap call), so project analysis tokens are limited to their project and a failed check is always 403. Note that on an instance where a group holds the global Execute Analysis permission, every member passes for every project.
+
+`commit` is the full lowercase commit SHA (40 or 64 hex characters). `name` starts with a letter or digit and continues with letters, digits, `.`, `_` or `-` (at most 128 characters); uploading the same name again for the same commit replaces the file atomically, so a re-run build does not fail. Hand the token to curl on stdin (`-H @-`), never on the command line.
+
+```bash
+# Upload (Windows stage)
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
+  -H @- \
+  -F "file=@coverage/cobertura.xml" \
+  "$SONAR_HOST_URL/api/chillcode_ci/handoff_upload?projectKey=$PROJECT_KEY&commit=$DRONE_COMMIT_SHA&name=coverage-windows.xml"
+
+# List and download (analysis stage); compare the X-Content-SHA256 header if needed
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -H @- \
+  "$SONAR_HOST_URL/api/chillcode_ci/handoff_list?projectKey=$PROJECT_KEY&commit=$DRONE_COMMIT_SHA"
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -H @- \
+  -o coverage-windows.xml \
+  "$SONAR_HOST_URL/api/chillcode_ci/handoff_download?projectKey=$PROJECT_KEY&commit=$DRONE_COMMIT_SHA&name=coverage-windows.xml"
+```
+
+Limits (each answered 413, nothing partial is kept): one file at most `chillcode.ci.handoff.maxFileSize` (32 MiB), at most `chillcode.ci.handoff.maxFilesPerCommit` (50) files and `chillcode.ci.handoff.maxBytesPerCommit` (256 MiB) per project and commit.
+
 ## API
 
 | Endpoint | Purpose |
@@ -180,6 +210,9 @@ The helper sends the commit as a `commit` query parameter, which the server igno
 | `GET /api/chillcode_mutation/status?projectKey={key}&branch={branch}` | Return whether a report exists and its basic score data. |
 | `POST /api/chillcode_mutation/delete?projectKey={key}&branch={branch}` | Delete the stored report for a project/branch. Requires `Authorization: Bearer $MUTATION_UPLOAD_TOKEN`. |
 | `GET /api/chillcode_mutation/badge?projectKey={key}&branch={branch}` | Return a mutation-score SVG badge. |
+| `POST /api/chillcode_ci/handoff_upload?projectKey={key}&commit={sha}&name={name}` | Store a CI handoff file (`file` is required multipart data). Answers `name`, `size`, `sha256`, `expiresAt`. Requires Execute Analysis on the project. |
+| `GET /api/chillcode_ci/handoff_download?projectKey={key}&commit={sha}&name={name}` | Return the file as `application/octet-stream` with header `X-Content-SHA256`; 404 when absent or expired. Requires Execute Analysis on the project. |
+| `GET /api/chillcode_ci/handoff_list?projectKey={key}&commit={sha}` | List the live files (`name`, `size`, `sha256`, `uploadedAt`, `expiresAt`). Requires Execute Analysis on the project. |
 
 `branch` defaults to `main` when omitted. `download`, `summary` and `status` answer 404 unless the caller may browse the project in SonarQube; `badge` stays public so a README can embed it.
 
@@ -201,7 +234,7 @@ bash -n scripts/normalize-mutation-report.sh scripts/upload-mutation-report.sh
 ## Repository layout
 
 ```text
-backend/     SonarQube plugin, API, storage, parser, metrics, and pages
+backend/     SonarQube plugin, API, storage, CI handoff, parser, metrics, and pages
 frontend/    React page extensions built into backend resources
 scripts/     Upload helper and mutation-report converters
 schemas/     Normalized report schema
