@@ -855,6 +855,93 @@ class CiHandoffStorageServiceTest {
     assertThrows(IOException.class, () -> hooked.store("project", SHA1, "a", in("x")));
   }
 
+  @Test
+  void neverReadsALiveEntryWhoseDataFileIsASymlink() throws Exception {
+    Path secret = temp.resolve("secret.txt");
+    Files.writeString(secret, "outside secret");
+    Path dir = root.resolve("project").resolve(SHA1);
+    Files.createDirectories(dir);
+    Files.createSymbolicLink(dir.resolve("a"), secret);
+    Files.writeString(
+        dir.resolve(".a.meta"),
+        "{\"sha256\":\"x\",\"size\":14,\"uploadedAt\":" + T0.toEpochMilli() + "}");
+
+    assertTrue(storage.open("project", SHA1, "a").isEmpty(), "download followed a symlinked file");
+    assertEquals(List.of(), storage.list("project", SHA1));
+    assertEquals("outside secret", Files.readString(secret));
+  }
+
+  @Test
+  void opensTheDataFileWithoutFollowingALinkEvenAfterTheCheck() throws Exception {
+    Path secret = temp.resolve("secret.txt");
+    Files.writeString(secret, "outside secret");
+    Path dir = root.resolve("project").resolve(SHA1);
+    Files.createDirectories(dir);
+    Files.createSymbolicLink(dir.resolve("a"), secret);
+    HookedStorage hooked = new HookedStorage(root, clock);
+    // Simulates the data file being swapped for a link right after the visibility check.
+    hooked.trustEveryEntry = true;
+
+    assertThrows(IOException.class, () -> hooked.open("project", SHA1, "a"));
+  }
+
+  @Test
+  void createsTheTemporaryFileBeforeTheLockIsReleased() throws Exception {
+    AtomicReference<Exception> sweepFailure = new AtomicReference<>();
+    HookedStorage hooked = new HookedStorage(root, clock);
+    hooked.afterPrepare =
+        () -> {
+          // A sweep that gets the lock right after the locked preparation step must find the
+          // upload's temporary file and leave its directories alone.
+          Thread sweeper =
+              new Thread(
+                  () -> {
+                    try {
+                      hooked.sweepExpired();
+                    } catch (IOException | RuntimeException e) {
+                      sweepFailure.set(e);
+                    }
+                  });
+          sweeper.start();
+          joinQuietly(sweeper);
+        };
+
+    hooked.store("project", SHA1, "a", in("x"));
+
+    assertNull(sweepFailure.get());
+    assertEquals(1, hooked.list("project", SHA1).size());
+  }
+
+  @Test
+  void rejectsAFullCommitBeforeReadingTheUpload() throws Exception {
+    CiHandoffStorageService limited =
+        service(Map.of("chillcode.ci.handoff.maxFilesPerCommit", "1"));
+    limited.store("p", SHA1, "a", in("x"));
+    InputStream untouchable =
+        new InputStream() {
+          @Override
+          public int read() {
+            throw new IllegalStateException("the upload was read");
+          }
+        };
+
+    HandoffRejectedException e =
+        assertThrows(
+            HandoffRejectedException.class, () -> limited.store("p", SHA1, "b", untouchable));
+
+    assertEquals(413, e.status());
+    assertEquals(List.of(), temporaryFiles());
+  }
+
+  static void joinQuietly(Thread thread) {
+    try {
+      thread.join(10_000);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(e);
+    }
+  }
+
   static void awaitBlockedOrDone(Thread thread) {
     long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
     while (System.nanoTime() < deadline) {
@@ -890,6 +977,8 @@ class CiHandoffStorageServiceTest {
   static final class HookedStorage extends CiHandoffStorageService {
     Path unreadable;
     Runnable afterDirectories = () -> {};
+    Runnable afterPrepare = () -> {};
+    boolean trustEveryEntry;
     Thread sweeper;
 
     HookedStorage(Path root, Clock clock) {
@@ -908,6 +997,21 @@ class CiHandoffStorageServiceTest {
     void createDirectories(Path commitDir) throws IOException {
       super.createDirectories(commitDir);
       afterDirectories.run();
+    }
+
+    @Override
+    Optional<HandoffEntry> visibleEntry(Path dir, String name) {
+      if (trustEveryEntry) {
+        return Optional.of(new HandoffEntry(name, 1, "x", T0, T0.plus(Duration.ofDays(1))));
+      }
+      return super.visibleEntry(dir, name);
+    }
+
+    @Override
+    void prepareUpload(Path dir, String name, Path dataTmp)
+        throws HandoffRejectedException, IOException {
+      super.prepareUpload(dir, name, dataTmp);
+      afterPrepare.run();
     }
   }
 

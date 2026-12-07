@@ -279,6 +279,26 @@ class CiHandoffWebServiceTest {
   }
 
   @Test
+  void downloadNeverServesASymlinkedDataFile() throws Exception {
+    Path secret = temp.resolve("secret.txt");
+    Files.writeString(secret, "outside secret");
+    Path dir = root.resolve(OWN).resolve(SHA1);
+    Files.createDirectories(dir);
+    Files.createSymbolicLink(dir.resolve("a"), secret);
+    Files.writeString(
+        dir.resolve(".a.meta"),
+        "{\"sha256\":\"x\",\"size\":14,\"uploadedAt\":" + T0.toEpochMilli() + "}");
+
+    HandoffResponse download =
+        call("handoff_download", request(scanAllowedOn(OWN), OWN, "a", null));
+    HandoffResponse list = call("handoff_list", request(scanAllowedOn(OWN), OWN, null, null));
+
+    assertEquals(404, download.status);
+    assertFalse(download.text().contains("outside secret"));
+    assertEquals(0, JSON.readTree(list.text()).get("files").size());
+  }
+
+  @Test
   void downloadRejectsAnInvalidNameWith400() throws Exception {
     assertEquals(
         400, call("handoff_download", request(scanAllowedOn(OWN), OWN, "../a", null)).status);

@@ -143,13 +143,7 @@ public class CiHandoffStorageService {
     Path dataTmp = dir.resolve("." + name + "." + id + TMP_SUFFIX);
     Path metaTmp = dir.resolve("." + name + "." + id + META_SUFFIX + TMP_SUFFIX);
     try {
-      synchronized (lock) {
-        checkFileCount(usage(dir, name));
-        // Directories and the temporary file appear under the lock, so a concurrent sweep never
-        // sees (and removes) the still-empty directories of this upload.
-        createDirectories(dir);
-        Files.createFile(dataTmp);
-      }
+      prepareUpload(dir, name, dataTmp);
       MessageDigest digest = digest("SHA-256");
       long size = copyLimited(content, dataTmp, digest);
       HandoffEntry entry = entry(name, size, HexFormat.of().formatHex(digest.digest()), now());
@@ -179,6 +173,20 @@ public class CiHandoffStorageService {
     } finally {
       Files.deleteIfExists(dataTmp);
       Files.deleteIfExists(metaTmp);
+    }
+  }
+
+  /**
+   * The locked first step of an upload: the file-count pre-check (before any byte is read), then
+   * the directories and the empty temporary file. Both appear under the lock, so a concurrent sweep
+   * never sees (and removes) the still-empty directories of this upload.
+   */
+  void prepareUpload(Path dir, String name, Path dataTmp)
+      throws HandoffRejectedException, IOException {
+    synchronized (lock) {
+      checkFileCount(usage(dir, name));
+      createDirectories(dir);
+      Files.createFile(dataTmp);
     }
   }
 
@@ -355,7 +363,12 @@ public class CiHandoffStorageService {
     return entries;
   }
 
-  private Optional<HandoffEntry> visibleEntry(Path dir, String name) {
+  /**
+   * The entry if its data file is a regular file (not a symbolic link) with a live sidecar.
+   * Package-private as a seam: {@link #open} opens the data file without following links as well,
+   * so a file swapped for a link after this check is still refused.
+   */
+  Optional<HandoffEntry> visibleEntry(Path dir, String name) {
     if (!Files.isRegularFile(dir.resolve(name), NOFOLLOW)) {
       return Optional.empty();
     }
