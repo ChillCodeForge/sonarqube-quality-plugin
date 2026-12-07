@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -668,7 +669,7 @@ class CiHandoffStorageServiceTest {
           longer.add(key);
           String segment = CiHandoffStorageService.projectSegment(key);
           String previous = owners.putIfAbsent(segment, key);
-          assertTrue(previous == null, key + " and " + previous + " share " + segment);
+          assertNull(previous, key + " and " + previous + " share " + segment);
           assertEquals(key, decode(segment));
         }
       }
@@ -789,7 +790,7 @@ class CiHandoffStorageServiceTest {
 
   @Test
   void aSweepCannotRemoveTheDirectoryOfAnUploadBeingPrepared() throws Exception {
-    AtomicReference<Throwable> sweepFailure = new AtomicReference<>();
+    AtomicReference<Exception> sweepFailure = new AtomicReference<>();
     HookedStorage hooked = new HookedStorage(root, clock);
     hooked.afterDirectories =
         () -> {
@@ -799,8 +800,8 @@ class CiHandoffStorageServiceTest {
                   () -> {
                     try {
                       hooked.sweepExpired();
-                    } catch (Throwable t) {
-                      sweepFailure.set(t);
+                    } catch (IOException | RuntimeException e) {
+                      sweepFailure.set(e);
                     }
                   });
           sweeper.start();
@@ -811,7 +812,7 @@ class CiHandoffStorageServiceTest {
     hooked.store("project", SHA1, "a", in("x"));
     hooked.sweeper.join(10_000);
 
-    assertEquals(null, sweepFailure.get());
+    assertNull(sweepFailure.get());
     assertEquals(1, hooked.list("project", SHA1).size());
   }
 
