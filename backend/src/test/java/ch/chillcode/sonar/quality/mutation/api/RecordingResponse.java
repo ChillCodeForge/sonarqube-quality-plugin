@@ -11,11 +11,12 @@ import org.sonar.api.utils.text.XmlWriter;
 /**
  * A response that records what was streamed into it: the status, the media type and the body. A
  * hand-written fake rather than a mock, so the suite needs no Mockito agent attached to the JVM.
- * Every method the web service does not stream through throws.
+ * Headers are recorded; every other method the web service does not stream through throws.
  */
 final class RecordingResponse implements Response, Response.Stream {
 
   private final ByteArrayOutputStream body = new ByteArrayOutputStream();
+  private final java.util.Map<String, String> headers = new java.util.LinkedHashMap<>();
   private Integer status;
   private String mediaType;
 
@@ -29,6 +30,10 @@ final class RecordingResponse implements Response, Response.Stream {
 
   String body() {
     return body.toString(StandardCharsets.UTF_8);
+  }
+
+  byte[] bodyBytes() {
+    return body.toByteArray();
   }
 
   @Override
@@ -70,16 +75,17 @@ final class RecordingResponse implements Response, Response.Stream {
 
   @Override
   public Response setHeader(String name, String value) {
-    throw new UnsupportedOperationException();
+    headers.put(name, value);
+    return this;
   }
 
   @Override
   public Collection<String> getHeaderNames() {
-    throw new UnsupportedOperationException();
+    return headers.keySet();
   }
 
   @Override
   public String getHeader(String name) {
-    throw new UnsupportedOperationException();
+    return headers.get(name);
   }
 }
