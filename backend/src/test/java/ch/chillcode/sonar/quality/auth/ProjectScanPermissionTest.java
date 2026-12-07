@@ -14,6 +14,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -28,15 +29,6 @@ class ProjectScanPermissionTest {
   private static final String LOGGED_IN = "{\"isLoggedIn\":true,\"login\":\"ci\"}";
   private static final String ANONYMOUS = "{\"isLoggedIn\":false}";
 
-  private static String projects(String... keys) {
-    StringBuilder json = new StringBuilder("{\"projects\":[");
-    for (int i = 0; i < keys.length; i++) {
-      if (i > 0) json.append(',');
-      json.append("{\"key\":\"").append(keys[i]).append("\",\"name\":\"N\"}");
-    }
-    return json.append("]}").toString();
-  }
-
   /**
    * A connector answering users/current with {@code current} and the scan probe via {@code scan}.
    */
@@ -50,15 +42,24 @@ class ProjectScanPermissionTest {
       if ("api/users/current".equals(request.getPath())) {
         return answer(currentStatus, current);
       }
-      if ("api/projects/search_my_scannable_projects".equals(request.getPath())) {
+      if ("batch/project".equals(request.getPath())) {
         return scan.apply(request);
       }
       return answer(404, "{}");
     };
   }
 
+  /**
+   * A logged-in caller; batch/project answers like the live server: 200 for a project the caller
+   * may analyse, 403 for another existing one.
+   */
   private static LocalConnector scannable(String... keys) {
-    return connector(new ArrayList<>(), 200, LOGGED_IN, r -> answer(200, projects(keys)));
+    Set<String> allowed = Set.of(keys);
+    return connector(
+        new ArrayList<>(),
+        200,
+        LOGGED_IN,
+        r -> answer(allowed.contains(r.getParam("key")) ? 200 : 403, "{}"));
   }
 
   static LocalConnector.LocalResponse answer(int status, String body) {
@@ -106,16 +107,9 @@ class ProjectScanPermissionTest {
   }
 
   @Test
-  void matchesTheKeyExactlyNotAsSubstringOrIgnoringCase() {
-    assertEquals(
-        ProjectScanPermission.Result.FORBIDDEN,
-        ProjectScanPermission.check(scannable("proj-extra", "xproj", "PROJ", "pro"), "proj"));
-  }
-
-  @Test
   void answersUnauthenticatedForAnAnonymousCaller() {
     List<LocalConnector.LocalRequest> calls = new ArrayList<>();
-    LocalConnector connector = connector(calls, 200, ANONYMOUS, r -> answer(200, projects("proj")));
+    LocalConnector connector = connector(calls, 200, ANONYMOUS, r -> answer(200, "{}"));
 
     assertEquals(
         ProjectScanPermission.Result.UNAUTHENTICATED,
@@ -125,8 +119,7 @@ class ProjectScanPermissionTest {
 
   @Test
   void answersUnauthenticatedWhenTheIdentityProbeSaysUnauthorized() {
-    LocalConnector connector =
-        connector(new ArrayList<>(), 401, "{}", r -> answer(200, projects("proj")));
+    LocalConnector connector = connector(new ArrayList<>(), 401, "{}", r -> answer(200, "{}"));
 
     assertEquals(
         ProjectScanPermission.Result.UNAUTHENTICATED,
@@ -137,7 +130,7 @@ class ProjectScanPermissionTest {
   @ValueSource(ints = {403, 500})
   void failsClosedWhenTheIdentityProbeFails(int status) {
     LocalConnector connector =
-        connector(new ArrayList<>(), status, LOGGED_IN, r -> answer(200, projects("proj")));
+        connector(new ArrayList<>(), status, LOGGED_IN, r -> answer(200, "{}"));
 
     assertEquals(
         ProjectScanPermission.Result.FORBIDDEN, ProjectScanPermission.check(connector, "proj"));
@@ -146,35 +139,7 @@ class ProjectScanPermissionTest {
   @ParameterizedTest
   @ValueSource(strings = {"not json", "{\"isLoggedIn\":\"yes\"}", "[]", ""})
   void failsClosedOnAnUnreadableIdentity(String body) {
-    LocalConnector connector =
-        connector(new ArrayList<>(), 200, body, r -> answer(200, projects("proj")));
-
-    assertEquals(
-        ProjectScanPermission.Result.FORBIDDEN, ProjectScanPermission.check(connector, "proj"));
-  }
-
-  @ParameterizedTest
-  @ValueSource(ints = {401, 403, 404, 500})
-  void failsClosedWhenTheScanProbeAnswersAnError(int status) {
-    LocalConnector connector =
-        connector(new ArrayList<>(), 200, LOGGED_IN, r -> answer(status, projects("proj")));
-
-    assertEquals(
-        ProjectScanPermission.Result.FORBIDDEN, ProjectScanPermission.check(connector, "proj"));
-  }
-
-  @ParameterizedTest
-  @ValueSource(
-      strings = {
-        "garbage",
-        "{}",
-        "{\"projects\":{}}",
-        "{\"projects\":[{\"name\":\"proj\"}]}",
-        "{\"projects\":[\"proj\"]}",
-        "{\"projects\":[{\"key\":5}]}"
-      })
-  void failsClosedOnAnUnexpectedScanProbeBody(String body) {
-    LocalConnector connector = connector(new ArrayList<>(), 200, LOGGED_IN, r -> answer(200, body));
+    LocalConnector connector = connector(new ArrayList<>(), 200, body, r -> answer(200, "{}"));
 
     assertEquals(
         ProjectScanPermission.Result.FORBIDDEN, ProjectScanPermission.check(connector, "proj"));
@@ -202,97 +167,51 @@ class ProjectScanPermissionTest {
         ProjectScanPermission.Result.FORBIDDEN, ProjectScanPermission.check(scannable(" "), " "));
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {401, 403, 404, 500, 302, 204})
+  void failsClosedWhenTheScanProbeAnswersAnythingButOk(int status) {
+    LocalConnector connector =
+        connector(new ArrayList<>(), 200, LOGGED_IN, r -> answer(status, "{}"));
+
+    assertEquals(
+        ProjectScanPermission.Result.FORBIDDEN, ProjectScanPermission.check(connector, "proj"));
+  }
+
   @Test
-  void asksForTheWholeListBecauseTheSearchMatchesNamesOnly() {
+  void asksTheScannerEndpointAboutExactlyThatProject() {
     List<LocalConnector.LocalRequest> calls = new ArrayList<>();
     ProjectScanPermission.check(
-        connector(calls, 200, LOGGED_IN, r -> answer(200, projects("proj"))), "proj");
+        connector(calls, 200, LOGGED_IN, r -> answer(200, "{}")), "my:proj");
 
     assertEquals(2, calls.size());
     LocalConnector.LocalRequest identity = calls.get(0);
     LocalConnector.LocalRequest scan = calls.get(1);
     assertEquals("api/users/current", identity.getPath());
     assertEquals("GET", identity.getMethod());
-    assertEquals("api/projects/search_my_scannable_projects", scan.getPath());
+    assertFalse(identity.hasParam("key"));
+    assertEquals(Map.of(), identity.getParameterMap());
+    assertEquals("batch/project", scan.getPath());
     assertEquals("GET", scan.getMethod());
     assertEquals("application/json", scan.getMediaType());
-    assertFalse(scan.hasParam("q"));
-    assertNull(scan.getParam("q"));
-    assertEquals(List.of(), scan.getMultiParam("q"));
-    assertEquals(Map.of(), scan.getParameterMap());
+    assertTrue(scan.hasParam("key"));
+    assertEquals("my:proj", scan.getParam("key"));
+    assertEquals(List.of("my:proj"), scan.getMultiParam("key"));
+    assertEquals("my:proj", scan.getParameterMap().get("key")[0]);
+    assertEquals(1, scan.getParameterMap().size());
+    assertFalse(scan.hasParam("branch"));
+    assertNull(scan.getParam("branch"));
+    assertEquals(List.of(), scan.getMultiParam("branch"));
+    // The local call runs as the outer request's caller; no credential is forwarded or added.
     assertEquals(Optional.empty(), scan.getHeader("Authorization"));
   }
 
   @Test
-  void followsPagingWhenTheServerPagesTheList() {
-    List<LocalConnector.LocalRequest> calls = new ArrayList<>();
+  void ignoresTheScanProbeBody() {
     LocalConnector connector =
-        connector(
-            calls,
-            200,
-            LOGGED_IN,
-            r ->
-                "2".equals(r.getParam("p"))
-                    ? answer(
-                        200,
-                        "{\"paging\":{\"pageIndex\":2,\"pageSize\":2,\"total\":3},"
-                            + "\"projects\":[{\"key\":\"proj\"}]}")
-                    : answer(
-                        200,
-                        "{\"paging\":{\"pageIndex\":1,\"pageSize\":2,\"total\":3},"
-                            + "\"projects\":[{\"key\":\"a\"},{\"key\":\"b\"}]}"));
+        connector(new ArrayList<>(), 200, LOGGED_IN, r -> answer(200, "\u0000 not json"));
 
     assertEquals(
         ProjectScanPermission.Result.ALLOWED, ProjectScanPermission.check(connector, "proj"));
-    LocalConnector.LocalRequest second = calls.get(2);
-    assertTrue(second.hasParam("p"));
-    assertEquals(List.of("2"), second.getMultiParam("p"));
-    assertEquals("2", second.getParameterMap().get("p")[0]);
-  }
-
-  @Test
-  void stopsAtTheLastPageWithoutAMatch() {
-    List<LocalConnector.LocalRequest> calls = new ArrayList<>();
-    LocalConnector connector =
-        connector(
-            calls,
-            200,
-            LOGGED_IN,
-            r ->
-                answer(
-                    200,
-                    "{\"paging\":{\"total\":2},\"projects\":[{\"key\":\"a\"},{\"key\":\"b\"}]}"));
-
-    assertEquals(
-        ProjectScanPermission.Result.FORBIDDEN, ProjectScanPermission.check(connector, "proj"));
-    assertEquals(2, calls.size());
-  }
-
-  @Test
-  void failsClosedOnAnEndlessPagedList() {
-    List<LocalConnector.LocalRequest> calls = new ArrayList<>();
-    LocalConnector connector =
-        connector(
-            calls,
-            200,
-            LOGGED_IN,
-            r -> answer(200, "{\"paging\":{\"total\":1000000},\"projects\":[{\"key\":\"a\"}]}"));
-
-    assertEquals(
-        ProjectScanPermission.Result.FORBIDDEN, ProjectScanPermission.check(connector, "proj"));
-    assertEquals(1 + ProjectScanPermission.MAX_PAGES, calls.size());
-  }
-
-  @Test
-  void failsClosedOnAnEmptyPageBeforeTheTotal() {
-    List<LocalConnector.LocalRequest> calls = new ArrayList<>();
-    LocalConnector connector =
-        connector(
-            calls, 200, LOGGED_IN, r -> answer(200, "{\"paging\":{\"total\":5},\"projects\":[]}"));
-
-    assertEquals(
-        ProjectScanPermission.Result.FORBIDDEN, ProjectScanPermission.check(connector, "proj"));
-    assertEquals(2, calls.size());
   }
 
   @Test
@@ -317,8 +236,7 @@ class ProjectScanPermissionTest {
   @Test
   void authorizeAnswersUnauthorizedForAnAnonymousCaller() throws IOException {
     TextResponse response = new TextResponse();
-    LocalConnector connector =
-        connector(new ArrayList<>(), 200, ANONYMOUS, r -> answer(200, projects("proj")));
+    LocalConnector connector = connector(new ArrayList<>(), 200, ANONYMOUS, r -> answer(200, "{}"));
 
     assertFalse(ProjectScanPermission.authorize(connector, response, "proj"));
     assertEquals(401, response.status);

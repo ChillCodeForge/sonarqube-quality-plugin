@@ -92,16 +92,16 @@ class MutationStateWebServiceTest {
 
   /** A logged-in caller who may execute analysis on exactly {@code scannable}. */
   private static LocalConnector scanner(String... scannable) {
-    StringBuilder projects = new StringBuilder("{\"projects\":[");
-    for (int i = 0; i < scannable.length; i++) {
-      if (i > 0) projects.append(',');
-      projects.append("{\"key\":\"").append(scannable[i]).append("\"}");
-    }
-    String list = projects.append("]}").toString();
-    return call ->
-        "api/users/current".equals(call.getPath())
-            ? answer(200, "{\"isLoggedIn\":true}")
-            : answer(200, list);
+    Set<String> allowed = Set.of(scannable);
+    return call -> {
+      if ("api/users/current".equals(call.getPath())) {
+        return answer(200, "{\"isLoggedIn\":true}");
+      }
+      if ("batch/project".equals(call.getPath())) {
+        return answer(allowed.contains(call.getParam("key")) ? 200 : 403, "{}");
+      }
+      return answer(404, "{}");
+    };
   }
 
   private static LocalConnector anonymous() {

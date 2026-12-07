@@ -15,12 +15,13 @@ import org.sonar.api.server.ws.Response;
  * SonarQube itself through {@link LocalConnector}: the local calls run as the outer request's user
  * or token, so the answer is SonarQube's own permission model, not a parallel one.
  *
- * <p>The probe is {@code api/projects/search_my_scannable_projects}, which lists the projects the
- * caller may scan (project "Execute Analysis" or the global scan permission). Its {@code q} filter
- * matches project names only, never keys, so the whole list is requested and the key is compared
- * exactly. The action is unpaged today; a {@code paging} object is followed defensively up to
- * {@link #MAX_PAGES}. {@code api/users/current} tells an anonymous caller (401) from a refused one
- * (403). Any error or unexpected answer is {@link Result#FORBIDDEN}: the check fails closed.
+ * <p>The probe is {@code batch/project?key=}, the endpoint the scanner itself calls before pushing
+ * an analysis. Verified live on SonarQube 26.12 (issue #85): 200 when the caller may execute
+ * analysis on that project (project permission or global {@code scan}), 403 when not (for example a
+ * project analysis token of another project), 404 for an unknown project. Only 200 is allowed.
+ * {@code api/users/current} runs first and tells an anonymous caller (401) from a refused one
+ * (403). Any other status, an unreadable answer or an exception is {@link Result#FORBIDDEN}: the
+ * check fails closed.
  */
 public final class ProjectScanPermission {
 
@@ -31,11 +32,8 @@ public final class ProjectScanPermission {
     FORBIDDEN
   }
 
-  /** Pages of the scannable-projects list read before the check gives up (fails closed). */
-  static final int MAX_PAGES = 20;
-
   static final String CURRENT_USER_PATH = "api/users/current";
-  static final String SCANNABLE_PROJECTS_PATH = "api/projects/search_my_scannable_projects";
+  static final String SCANNER_PROJECT_PATH = "batch/project";
 
   private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -55,7 +53,9 @@ public final class ProjectScanPermission {
       if (identity != Result.ALLOWED) {
         return identity;
       }
-      return mayScan(connector, projectKey) ? Result.ALLOWED : Result.FORBIDDEN;
+      LocalConnector.LocalResponse scan =
+          connector.call(new Get(SCANNER_PROJECT_PATH, Map.of("key", projectKey)));
+      return scan.getStatus() == 200 ? Result.ALLOWED : Result.FORBIDDEN;
     } catch (RuntimeException | IOException e) {
       return Result.FORBIDDEN;
     }
@@ -96,38 +96,6 @@ public final class ProjectScanPermission {
     return loggedIn.booleanValue() ? Result.ALLOWED : Result.UNAUTHENTICATED;
   }
 
-  private static boolean mayScan(LocalConnector connector, String projectKey) throws IOException {
-    long seen = 0;
-    for (int page = 1; page <= MAX_PAGES; page++) {
-      Map<String, String> params = page == 1 ? Map.of() : Map.of("p", Integer.toString(page));
-      LocalConnector.LocalResponse response =
-          connector.call(new Get(SCANNABLE_PROJECTS_PATH, params));
-      if (response.getStatus() != 200) {
-        return false;
-      }
-      JsonNode body = MAPPER.readTree(response.getBytes());
-      JsonNode projects = body.path("projects");
-      if (!projects.isArray()) {
-        return false;
-      }
-      for (JsonNode project : projects) {
-        JsonNode key = project.path("key");
-        if (!key.isTextual()) {
-          return false;
-        }
-        if (projectKey.equals(key.textValue())) {
-          return true;
-        }
-      }
-      seen += projects.size();
-      JsonNode total = body.path("paging").path("total");
-      if (!total.canConvertToLong() || seen >= total.longValue() || projects.isEmpty()) {
-        return false;
-      }
-    }
-    return false;
-  }
-
   /** A local GET as the outer request's caller; only the given parameters are set. */
   static final class Get implements LocalConnector.LocalRequest {
 
@@ -136,7 +104,7 @@ public final class ProjectScanPermission {
 
     Get(String path, Map<String, String> params) {
       this.path = path;
-      this.params = params;
+      this.params = Map.copyOf(params);
     }
 
     @Override
