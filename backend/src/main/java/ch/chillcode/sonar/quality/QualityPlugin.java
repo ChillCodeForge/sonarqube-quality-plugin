@@ -1,5 +1,7 @@
 package ch.chillcode.sonar.quality;
 
+import ch.chillcode.sonar.quality.ci.CiHandoffStorageService;
+import ch.chillcode.sonar.quality.ci.CiHandoffWebService;
 import ch.chillcode.sonar.quality.measure.MutationMeasureComputer;
 import ch.chillcode.sonar.quality.metrics.MutationMetrics;
 import ch.chillcode.sonar.quality.mutation.api.MutationWebService;
@@ -23,6 +25,11 @@ public class QualityPlugin implements Plugin {
 
     // WebService
     context.addExtension(MutationWebService.class);
+
+    // CI handoff ("CI-Ablage"): files a CI stage hands to a later stage,
+    // per project and commit, guarded by Execute Analysis on the project.
+    context.addExtension(CiHandoffStorageService.class);
+    context.addExtension(CiHandoffWebService.class);
 
     // Sensor - will be instantiated with Configuration by SonarQube DI
     context.addExtension(MutationSensor.class);

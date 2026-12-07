@@ -11,17 +11,15 @@ import org.sonar.api.server.ws.LocalConnector;
 import org.sonar.api.server.ws.Response;
 
 /**
- * Whether the caller of the current web-service request may execute analysis on a project, asked of
- * SonarQube itself through {@link LocalConnector}: the local calls run as the outer request's user
- * or token, so the answer is SonarQube's own permission model, not a parallel one.
+ * Whether the caller behind {@code request.localConnector()} may execute analysis on a project,
+ * answered by SonarQube itself.
  *
- * <p>The probe is {@code batch/project?key=}, the endpoint the scanner itself calls before pushing
- * an analysis. Verified live on SonarQube 26.12 (issue #85): 200 when the caller may execute
- * analysis on that project (project permission or global {@code scan}), 403 when not (for example a
- * project analysis token of another project), 404 for an unknown project. Only 200 is allowed.
- * {@code api/users/current} runs first and tells an anonymous caller (401) from a refused one
- * (403). Any other status, an unreadable answer or an exception is {@link Result#FORBIDDEN}: the
- * check fails closed.
+ * <p>The check asks the scanner's own bootstrap endpoint {@code batch/project?key=} through the
+ * local connector, which runs as the caller of the outer request. Verified live on SonarQube 26.12
+ * (issue #85): it answers 200 when the caller holds Execute Analysis on the project (project or
+ * global permission, or a project analysis token for that project), 403 for a foreign project and
+ * 404 for an unknown key. Anonymous callers are recognised first through {@code api/users/current}.
+ * Every other answer and every failure is {@link Result#FORBIDDEN}: the check fails closed.
  */
 public final class ProjectScanPermission {
 
@@ -32,8 +30,9 @@ public final class ProjectScanPermission {
     FORBIDDEN
   }
 
-  static final String CURRENT_USER_PATH = "api/users/current";
-  static final String SCANNER_PROJECT_PATH = "batch/project";
+  static final String IDENTITY_PATH = "api/users/current";
+  static final String PROBE_PATH = "batch/project";
+  static final String PROBE_PARAM = "key";
 
   private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -45,18 +44,21 @@ public final class ProjectScanPermission {
    * error (fail closed).
    */
   public static Result check(LocalConnector connector, String projectKey) {
-    if (connector == null || projectKey == null || projectKey.isBlank()) {
+    if (connector == null) {
       return Result.FORBIDDEN;
     }
     try {
-      Result identity = identity(connector);
+      Result identity = identity(connector.call(new LocalGet(IDENTITY_PATH, Map.of())));
       if (identity != Result.ALLOWED) {
         return identity;
       }
-      LocalConnector.LocalResponse scan =
-          connector.call(new Get(SCANNER_PROJECT_PATH, Map.of("key", projectKey)));
-      return scan.getStatus() == 200 ? Result.ALLOWED : Result.FORBIDDEN;
-    } catch (RuntimeException | IOException e) {
+      if (projectKey == null || projectKey.isBlank()) {
+        return Result.FORBIDDEN;
+      }
+      int status =
+          connector.call(new LocalGet(PROBE_PATH, Map.of(PROBE_PARAM, projectKey))).getStatus();
+      return status == 200 ? Result.ALLOWED : Result.FORBIDDEN;
+    } catch (RuntimeException e) {
       return Result.FORBIDDEN;
     }
   }
@@ -70,41 +72,43 @@ public final class ProjectScanPermission {
     if (result == Result.ALLOWED) {
       return true;
     }
-    int status = result == Result.UNAUTHENTICATED ? 401 : 403;
-    String message = result == Result.UNAUTHENTICATED ? "Unauthorized" : "Forbidden";
+    boolean anonymous = result == Result.UNAUTHENTICATED;
     response.stream()
         .setMediaType("text/plain")
-        .setStatus(status)
+        .setStatus(anonymous ? 401 : 403)
         .output()
-        .write(message.getBytes(StandardCharsets.UTF_8));
+        .write((anonymous ? "Unauthorized" : "Forbidden").getBytes(StandardCharsets.UTF_8));
     return false;
   }
 
   /** ALLOWED for a logged-in caller, UNAUTHENTICATED for an anonymous one, else FORBIDDEN. */
-  private static Result identity(LocalConnector connector) throws IOException {
-    LocalConnector.LocalResponse response = connector.call(new Get(CURRENT_USER_PATH, Map.of()));
+  private static Result identity(LocalConnector.LocalResponse response) {
     if (response.getStatus() == 401) {
       return Result.UNAUTHENTICATED;
     }
     if (response.getStatus() != 200) {
       return Result.FORBIDDEN;
     }
-    JsonNode loggedIn = MAPPER.readTree(response.getBytes()).path("isLoggedIn");
-    if (!loggedIn.isBoolean()) {
+    JsonNode loggedIn;
+    try {
+      loggedIn = MAPPER.readTree(response.getBytes()).get("isLoggedIn");
+    } catch (IOException e) {
+      return Result.FORBIDDEN;
+    }
+    if (loggedIn == null || !loggedIn.isBoolean()) {
       return Result.FORBIDDEN;
     }
     return loggedIn.booleanValue() ? Result.ALLOWED : Result.UNAUTHENTICATED;
   }
 
-  /** A local GET as the outer request's caller; only the given parameters are set. */
-  static final class Get implements LocalConnector.LocalRequest {
-
+  /** A GET through the local connector, carrying the outer caller's identity unchanged. */
+  private static final class LocalGet implements LocalConnector.LocalRequest {
     private final String path;
     private final Map<String, String> params;
 
-    Get(String path, Map<String, String> params) {
+    LocalGet(String path, Map<String, String> params) {
       this.path = path;
-      this.params = Map.copyOf(params);
+      this.params = params;
     }
 
     @Override
@@ -147,7 +151,7 @@ public final class ProjectScanPermission {
     public Map<String, String[]> getParameterMap() {
       Map<String, String[]> map = new java.util.HashMap<>();
       params.forEach((key, value) -> map.put(key, new String[] {value}));
-      return Map.copyOf(map);
+      return map;
     }
   }
 }
