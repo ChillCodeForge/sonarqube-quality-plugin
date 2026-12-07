@@ -11,7 +11,6 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -148,7 +147,7 @@ public class CiHandoffStorageService {
     Path dataTmp = dir.resolve("." + name + "." + id + TMP_SUFFIX);
     Path metaTmp = dir.resolve("." + name + "." + id + META_SUFFIX + TMP_SUFFIX);
     try {
-      MessageDigest digest = sha256();
+      MessageDigest digest = digest("SHA-256");
       long size = copyLimited(content, dataTmp, digest);
       HandoffEntry entry = entry(name, size, HexFormat.of().formatHex(digest.digest()), now());
       writeMeta(metaTmp, entry);
@@ -208,29 +207,31 @@ public class CiHandoffStorageService {
     }
   }
 
-  /** Deletes expired entries below the root, at most {@link #MAX_SWEEP_ENTRIES}. */
-  public int sweepExpired() {
+  /**
+   * Deletes expired entries below the root, at most {@link #MAX_SWEEP_ENTRIES}. A storage that
+   * cannot be read fails the sweep, and with it the upload, instead of growing unnoticed.
+   */
+  public int sweepExpired() throws IOException {
     return sweepExpired(MAX_SWEEP_ENTRIES);
   }
 
-  int sweepExpired(int limit) {
+  int sweepExpired(int limit) throws IOException {
     if (!Files.isDirectory(root)) {
       return 0;
     }
     int deleted = 0;
     synchronized (lock) {
-      try {
-        for (Path project : children(root)) {
-          if (deleted >= limit) {
-            break;
-          }
-          if (Files.isDirectory(project, NOFOLLOW)) {
-            deleted += sweepProject(project, limit - deleted);
-          }
+      for (Path project : children(root)) {
+        if (deleted >= limit) {
+          break;
         }
-      } catch (IOException e) {
-        LOG.warn("CI handoff sweep stopped early: {}", e.getMessage());
+        if (Files.isDirectory(project, NOFOLLOW)) {
+          deleted += sweepProject(project, limit - deleted);
+        }
       }
+    }
+    if (deleted > 0) {
+      LOG.debug("CI handoff sweep deleted {} expired entries", deleted);
     }
     return deleted;
   }
@@ -269,34 +270,33 @@ public class CiHandoffStorageService {
       return false;
     }
     String file = path.getFileName().toString();
-    try {
-      if (file.startsWith(".") && file.endsWith(META_SUFFIX)) {
-        String name = file.substring(1, file.length() - META_SUFFIX.length());
-        Optional<HandoffEntry> entry = readMeta(path, name);
-        if (entry.isPresent() && isVisible(entry.get())) {
-          return false;
-        }
-        Path data = dir.resolve(name);
-        if (Files.isRegularFile(data, NOFOLLOW)) {
-          Files.delete(data);
-        }
-        Files.delete(path);
-        return true;
+    if (file.startsWith(".") && file.endsWith(META_SUFFIX)) {
+      String name = file.substring(1, file.length() - META_SUFFIX.length());
+      Optional<HandoffEntry> entry = readMeta(path, name);
+      if (entry.isPresent() && isVisible(entry.get())) {
+        return false;
       }
-      boolean orphan = !file.startsWith(".") && !Files.exists(metaPath(dir, file), NOFOLLOW);
-      if ((orphan || file.endsWith(TMP_SUFFIX)) && isStale(path)) {
-        Files.delete(path);
-        return true;
+      Path data = dir.resolve(name);
+      if (Files.isRegularFile(data, NOFOLLOW)) {
+        Files.deleteIfExists(data);
       }
-    } catch (NoSuchFileException e) {
-      // Removed together with its sidecar earlier in this sweep.
+      return Files.deleteIfExists(path);
+    }
+    boolean orphan = !file.startsWith(".") && !Files.exists(metaPath(dir, file), NOFOLLOW);
+    if ((orphan || file.endsWith(TMP_SUFFIX)) && isStale(path)) {
+      // deleteIfExists: a finished upload may have removed its temporary file meanwhile.
+      Files.deleteIfExists(path);
+      return true;
     }
     return false;
   }
 
-  /** A temporary or orphaned file older than the TTL; younger ones may belong to a live upload. */
-  private boolean isStale(Path path) throws IOException {
-    Instant modified = Files.getLastModifiedTime(path, NOFOLLOW).toInstant();
+  /**
+   * A temporary or orphaned file older than the TTL; younger ones may belong to a live upload. Only
+   * called for regular files; a file that vanished reads as modified at the epoch.
+   */
+  private boolean isStale(Path path) {
+    Instant modified = Instant.ofEpochMilli(path.toFile().lastModified());
     return !modified.plus(ttl).isAfter(now());
   }
 
@@ -369,7 +369,7 @@ public class CiHandoffStorageService {
   }
 
   private static boolean isLong(JsonNode node) {
-    return node != null && node.isIntegralNumber() && node.canConvertToLong();
+    return node != null && node.canConvertToLong() && node.isIntegralNumber();
   }
 
   private void writeMeta(Path target, HandoffEntry entry) throws IOException {
@@ -497,11 +497,11 @@ public class CiHandoffStorageService {
     return clock.instant();
   }
 
-  private static MessageDigest sha256() {
+  static MessageDigest digest(String algorithm) {
     try {
-      return MessageDigest.getInstance("SHA-256");
+      return MessageDigest.getInstance(algorithm);
     } catch (NoSuchAlgorithmException e) {
-      throw new IllegalStateException("SHA-256 is not available", e);
+      throw new IllegalStateException(algorithm + " is not available", e);
     }
   }
 }

@@ -566,6 +566,77 @@ class CiHandoffStorageServiceTest {
   }
 
   @Test
+  void boundsTheSweepInsideOneProjectToo() throws Exception {
+    storage.store("p1", SHA1, "a", in("x"));
+    storage.store("p1", SHA256, "a", in("x"));
+    clock.set(T0.plus(Duration.ofDays(3)));
+
+    assertEquals(1, storage.sweepExpired(1));
+    assertEquals(1, listCommits("p1"));
+    assertEquals(1, storage.sweepExpired(1));
+    assertFalse(Files.exists(root.resolve("p1")));
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "{\"size\":1,\"uploadedAt\":NOW}",
+        "{\"sha256\":5,\"size\":1,\"uploadedAt\":NOW}",
+        "{\"sha256\":\"x\",\"uploadedAt\":NOW}",
+        "{\"sha256\":\"x\",\"size\":\"1\",\"uploadedAt\":NOW}",
+        "{\"sha256\":\"x\",\"size\":1}",
+        "{\"sha256\":\"x\",\"size\":1,\"uploadedAt\":1.5}",
+        "{\"sha256\":\"x\",\"size\":1,\"uploadedAt\":99999999999999999999}",
+        "[]",
+        ""
+      })
+  void treatsAnIncompleteSidecarAsAbsent(String sidecar) throws Exception {
+    Path dir = root.resolve("project").resolve(SHA1);
+    Files.createDirectories(dir);
+    Files.writeString(dir.resolve("a"), "x");
+    Files.writeString(dir.resolve(".a.meta"), sidecar.replace("NOW", "" + T0.toEpochMilli()));
+
+    assertTrue(storage.open("project", SHA1, "a").isEmpty());
+    assertEquals(List.of(), storage.list("project", SHA1));
+    assertEquals(1, storage.sweepExpired());
+    assertFalse(Files.exists(dir.resolve(".a.meta")));
+  }
+
+  @Test
+  void acceptsAValidSidecarWrittenByHand() throws Exception {
+    Path dir = root.resolve("project").resolve(SHA1);
+    Files.createDirectories(dir);
+    Files.writeString(dir.resolve("a"), "x");
+    Files.writeString(
+        dir.resolve(".a.meta"),
+        "{\"sha256\":\"abc\",\"size\":1,\"uploadedAt\":" + T0.toEpochMilli() + "}");
+
+    assertEquals("abc", storage.list("project", SHA1).get(0).sha256());
+  }
+
+  @Test
+  void refusesToWriteWhereAFileBlocksTheProjectDirectory() throws Exception {
+    Files.createDirectories(root);
+    Files.writeString(root.resolve("project"), "not a directory");
+
+    assertThrows(IOException.class, () -> storage.store("project", SHA1, "a", in("x")));
+    assertEquals("not a directory", Files.readString(root.resolve("project")));
+    assertTrue(storage.open("project", SHA1, "a").isEmpty());
+  }
+
+  @Test
+  void failsLoudlyWhenTheDigestAlgorithmIsMissing() {
+    assertThrows(IllegalStateException.class, () -> CiHandoffStorageService.digest("NO-SUCH"));
+    assertEquals("SHA-256", CiHandoffStorageService.digest("SHA-256").getAlgorithm());
+  }
+
+  int listCommits(String project) throws IOException {
+    try (Stream<Path> s = Files.list(root.resolve(project))) {
+      return (int) s.count();
+    }
+  }
+
+  @Test
   void sweepingAMissingRootIsANoOp() throws Exception {
     assertEquals(0, storage.sweepExpired());
     assertFalse(Files.exists(root));

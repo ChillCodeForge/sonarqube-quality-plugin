@@ -116,11 +116,12 @@ public class CiHandoffWebService implements WebService {
     }
     String commit = request.mandatoryParam(PARAM_COMMIT);
     String name = request.mandatoryParam(PARAM_NAME);
-    try (InputStream content = request.paramAsInputStream(PARAM_FILE)) {
-      if (content == null) {
-        writeText(response, 400, "file is required as multipart data");
-        return;
-      }
+    InputStream content = request.paramAsInputStream(PARAM_FILE);
+    if (content == null) {
+      writeText(response, 400, "file is required as multipart data");
+      return;
+    }
+    try (content) {
       HandoffEntry entry = storage.store(projectKey, commit, name, content);
       try (JsonWriter json = response.newJsonWriter()) {
         json.beginObject()
@@ -179,7 +180,10 @@ public class CiHandoffWebService implements WebService {
       return;
     }
     try (JsonWriter json = response.newJsonWriter()) {
-      json.beginObject().prop("projectKey", projectKey).prop("commit", commit).name("files");
+      json.beginObject()
+          .prop(PARAM_PROJECT_KEY, projectKey)
+          .prop(PARAM_COMMIT, commit)
+          .name("files");
       json.beginArray();
       for (HandoffEntry entry : entries) {
         json.beginObject()

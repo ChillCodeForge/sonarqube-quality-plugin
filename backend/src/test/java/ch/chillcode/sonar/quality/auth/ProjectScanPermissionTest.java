@@ -40,9 +40,7 @@ class ProjectScanPermissionTest {
     LocalConnector connector =
         call -> {
           calls.add(call);
-          return "api/users/current".equals(call.getPath())
-              ? answer(200, LOGGED_IN)
-              : answer(200, "{}");
+          return answer(200, "api/users/current".equals(call.getPath()) ? LOGGED_IN : "{}");
         };
 
     ProjectScanPermission.check(connector, "my:project");
