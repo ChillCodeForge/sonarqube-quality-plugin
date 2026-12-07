@@ -3,6 +3,8 @@ package ch.chillcode.sonar.quality;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.mock;
 
+import ch.chillcode.sonar.quality.ci.CiHandoffStorageService;
+import ch.chillcode.sonar.quality.ci.CiHandoffWebService;
 import ch.chillcode.sonar.quality.measure.MutationMeasureComputer;
 import ch.chillcode.sonar.quality.metrics.MutationMetrics;
 import ch.chillcode.sonar.quality.mutation.api.MutationWebService;
@@ -34,6 +36,8 @@ class QualityPluginTest {
             MutationReportParser.class,
             MutationReportStorageService.class,
             MutationWebService.class,
+            CiHandoffStorageService.class,
+            CiHandoffWebService.class,
             MutationSensor.class,
             MutationMeasureComputer.class,
             QualityDashboardPage.class,

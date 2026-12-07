@@ -1,0 +1,13 @@
+{
+  "projectKey": "my-project",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "files": [
+    {
+      "name": "coverage-windows.xml",
+      "size": 48213,
+      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "uploadedAt": "2026-12-07T10:00:00Z",
+      "expiresAt": "2026-12-09T10:00:00Z"
+    }
+  ]
+}
