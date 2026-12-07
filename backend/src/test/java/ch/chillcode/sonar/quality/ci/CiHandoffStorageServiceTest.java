@@ -1,0 +1,699 @@
+package ch.chillcode.sonar.quality.ci;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.stream.Stream;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.sonar.api.config.Configuration;
+
+class CiHandoffStorageServiceTest {
+
+  static final String SHA1 = "0123456789abcdef0123456789abcdef01234567";
+  static final String SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  static final Instant T0 = Instant.parse("2026-12-07T10:00:00Z");
+
+  @TempDir Path temp;
+  Path root;
+  MutableClock clock;
+  CiHandoffStorageService storage;
+
+  @BeforeEach
+  void setUp() {
+    root = temp.resolve("mutation-reports").resolve("@ci-handoff");
+    clock = new MutableClock(T0);
+    storage = service(Map.of());
+  }
+
+  CiHandoffStorageService service(Map<String, String> overrides) {
+    Map<String, String> values = new HashMap<>(overrides);
+    values.putIfAbsent(CiHandoffStorageService.KEY_STORAGE, root.toString());
+    return new CiHandoffStorageService(config(values), clock);
+  }
+
+  // --- configuration -----------------------------------------------------------------------
+
+  @Test
+  void defaultLimitsAreTheDocumentedOnes() {
+    assertEquals(32L * 1024 * 1024, CiHandoffStorageService.DEFAULT_MAX_FILE_SIZE);
+    assertEquals(50, CiHandoffStorageService.DEFAULT_MAX_FILES_PER_COMMIT);
+    assertEquals(256L * 1024 * 1024, CiHandoffStorageService.DEFAULT_MAX_BYTES_PER_COMMIT);
+    assertEquals(48, CiHandoffStorageService.DEFAULT_TTL_HOURS);
+    assertEquals(
+        "/opt/sonarqube/mutation-reports/@ci-handoff", CiHandoffStorageService.DEFAULT_ROOT);
+  }
+
+  @Test
+  void usesTheDefaultsWithoutConfiguration() {
+    CiHandoffStorageService defaults = new CiHandoffStorageService(config(Map.of()));
+
+    assertEquals(Path.of(CiHandoffStorageService.DEFAULT_ROOT), defaults.root());
+    assertEquals(CiHandoffStorageService.DEFAULT_MAX_FILE_SIZE, defaults.maxFileSize());
+    assertEquals(
+        CiHandoffStorageService.DEFAULT_MAX_FILES_PER_COMMIT, defaults.maxFilesPerCommit());
+    assertEquals(
+        CiHandoffStorageService.DEFAULT_MAX_BYTES_PER_COMMIT, defaults.maxBytesPerCommit());
+    assertEquals(Duration.ofHours(48), defaults.ttl());
+  }
+
+  @Test
+  void readsEveryConfigurationKey() {
+    CiHandoffStorageService configured =
+        service(
+            Map.of(
+                "chillcode.ci.handoff.maxFileSize", "10",
+                "chillcode.ci.handoff.maxFilesPerCommit", "3",
+                "chillcode.ci.handoff.maxBytesPerCommit", "25",
+                "chillcode.ci.handoff.ttlHours", "2"));
+
+    assertEquals(root, configured.root());
+    assertEquals(10, configured.maxFileSize());
+    assertEquals(3, configured.maxFilesPerCommit());
+    assertEquals(25, configured.maxBytesPerCommit());
+    assertEquals(Duration.ofHours(2), configured.ttl());
+  }
+
+  @Test
+  void fallsBackToDefaultsForNonPositiveValues() {
+    CiHandoffStorageService configured =
+        service(
+            Map.of(
+                "chillcode.ci.handoff.maxFileSize", "0",
+                "chillcode.ci.handoff.maxFilesPerCommit", "-1",
+                "chillcode.ci.handoff.maxBytesPerCommit", "0",
+                "chillcode.ci.handoff.ttlHours", "0"));
+
+    assertEquals(CiHandoffStorageService.DEFAULT_MAX_FILE_SIZE, configured.maxFileSize());
+    assertEquals(
+        CiHandoffStorageService.DEFAULT_MAX_FILES_PER_COMMIT, configured.maxFilesPerCommit());
+    assertEquals(
+        CiHandoffStorageService.DEFAULT_MAX_BYTES_PER_COMMIT, configured.maxBytesPerCommit());
+    assertEquals(Duration.ofHours(48), configured.ttl());
+  }
+
+  // --- store / open / list -----------------------------------------------------------------
+
+  @Test
+  void storesAFileAndReturnsItsMetadata() throws Exception {
+    byte[] content = "coverage report".getBytes(StandardCharsets.UTF_8);
+
+    HandoffEntry entry = storage.store("project", SHA1, "lcov.info", in(content));
+
+    assertEquals("lcov.info", entry.name());
+    assertEquals(content.length, entry.size());
+    assertEquals(sha256(content), entry.sha256());
+    assertEquals(T0, entry.uploadedAt());
+    assertEquals(T0.plus(Duration.ofHours(48)), entry.expiresAt());
+    assertArrayEquals(content, Files.readAllBytes(root.resolve("project/" + SHA1 + "/lcov.info")));
+  }
+
+  @Test
+  void opensAStoredFileWithItsMetadata() throws Exception {
+    byte[] content = {0, 1, 2, (byte) 0xff, 0x1f, (byte) 0x8b};
+    storage.store("project", SHA256, "coverage.xml.gz", in(content));
+
+    try (HandoffDownload download = storage.open("project", SHA256, "coverage.xml.gz").get()) {
+      assertArrayEquals(content, download.content().readAllBytes());
+      assertEquals(sha256(content), download.entry().sha256());
+      assertEquals(content.length, download.entry().size());
+    }
+  }
+
+  @Test
+  void opensNothingForAnUnknownFileCommitOrProject() throws Exception {
+    storage.store("project", SHA1, "a.txt", in("a"));
+
+    assertTrue(storage.open("project", SHA1, "b.txt").isEmpty());
+    assertTrue(storage.open("project", SHA256, "a.txt").isEmpty());
+    assertTrue(storage.open("other", SHA1, "a.txt").isEmpty());
+    assertEquals(List.of(), storage.list("other", SHA1));
+  }
+
+  @Test
+  void listsTheFilesOfOneCommitSortedByName() throws Exception {
+    storage.store("project", SHA1, "z.txt", in("zz"));
+    clock.advance(Duration.ofMinutes(1));
+    storage.store("project", SHA1, "a.txt", in("a"));
+    storage.store("project", SHA256, "other.txt", in("o"));
+
+    List<HandoffEntry> entries = storage.list("project", SHA1);
+
+    assertEquals(List.of("a.txt", "z.txt"), entries.stream().map(HandoffEntry::name).toList());
+    assertEquals(1, entries.get(0).size());
+    assertEquals(sha256("a".getBytes(StandardCharsets.UTF_8)), entries.get(0).sha256());
+    assertEquals(T0.plus(Duration.ofMinutes(1)), entries.get(0).uploadedAt());
+    assertEquals(T0, entries.get(1).uploadedAt());
+    assertEquals(T0.plus(Duration.ofHours(48)), entries.get(1).expiresAt());
+  }
+
+  @Test
+  void overwritesTheSameNameForTheSameCommit() throws Exception {
+    storage.store("project", SHA1, "report.xml", in("first"));
+    clock.advance(Duration.ofMinutes(5));
+
+    HandoffEntry second = storage.store("project", SHA1, "report.xml", in("second run"));
+
+    assertEquals(1, storage.list("project", SHA1).size());
+    assertEquals(sha256("second run".getBytes(StandardCharsets.UTF_8)), second.sha256());
+    assertEquals(T0.plus(Duration.ofMinutes(5)), storage.list("project", SHA1).get(0).uploadedAt());
+    try (HandoffDownload download = storage.open("project", SHA1, "report.xml").get()) {
+      assertEquals(
+          "second run", new String(download.content().readAllBytes(), StandardCharsets.UTF_8));
+    }
+    assertEquals(List.of(), temporaryFiles());
+  }
+
+  @Test
+  void keepsProjectsWhoseKeysWouldSanitizeAlikeApart() throws Exception {
+    storage.store("org:app", SHA1, "a.txt", in("colon"));
+    storage.store("org_app", SHA1, "a.txt", in("underscore"));
+
+    try (HandoffDownload colon = storage.open("org:app", SHA1, "a.txt").get();
+        HandoffDownload underscore = storage.open("org_app", SHA1, "a.txt").get()) {
+      assertEquals("colon", new String(colon.content().readAllBytes(), StandardCharsets.UTF_8));
+      assertEquals(
+          "underscore", new String(underscore.content().readAllBytes(), StandardCharsets.UTF_8));
+    }
+    assertNotEquals(
+        CiHandoffStorageService.projectSegment("org:app"),
+        CiHandoffStorageService.projectSegment("org_app"));
+  }
+
+  // --- validation ---------------------------------------------------------------------------
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "",
+        "0123456789ABCDEF0123456789abcdef01234567",
+        "0123456789abcdef0123456789abcdef0123456",
+        "0123456789abcdef0123456789abcdef012345678",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+        "0123456789abcdef0123456789abcdef01234567\n",
+        "../456789abcdef0123456789abcdef0123456789",
+        "/123456789abcdef0123456789abcdef01234567",
+        "０123456789abcdef0123456789abcdef01234567",
+        "main"
+      })
+  void rejectsAnInvalidCommit(String commit) {
+    HandoffRejectedException e =
+        assertThrows(
+            HandoffRejectedException.class, () -> storage.store("project", commit, "a", in("x")));
+    assertEquals(400, e.status());
+    assertThrows(HandoffRejectedException.class, () -> storage.open("project", commit, "a"));
+    assertThrows(HandoffRejectedException.class, () -> storage.list("project", commit));
+    assertFalse(Files.exists(root.resolve("project")));
+  }
+
+  @Test
+  void rejectsANullCommitOrName() {
+    assertThrows(HandoffRejectedException.class, () -> storage.store("project", null, "a", in("")));
+    assertThrows(
+        HandoffRejectedException.class, () -> storage.store("project", SHA1, null, in("")));
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "",
+        ".",
+        "..",
+        ".hidden",
+        "../escape",
+        "a/b",
+        "a%2Fb",
+        "%2F",
+        "/etc/passwd",
+        "a\\b",
+        "-leading-dash",
+        "_leading",
+        "näme.txt",
+        "a b",
+        "name\n",
+        "name:stream",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      })
+  void rejectsAnInvalidName(String name) {
+    HandoffRejectedException e =
+        assertThrows(
+            HandoffRejectedException.class, () -> storage.store("project", SHA1, name, in("x")));
+    assertEquals(400, e.status());
+    assertThrows(HandoffRejectedException.class, () -> storage.open("project", SHA1, name));
+    assertFalse(Files.exists(root.resolve("project")));
+  }
+
+  @Test
+  void acceptsANameOfExactly128Characters() throws Exception {
+    String name = "a".repeat(128);
+
+    assertEquals(name, storage.store("project", SHA1, name, in("x")).name());
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "",
+        ".",
+        "..",
+        "../escape",
+        "a/b",
+        "/abs",
+        "a%2Fb",
+        "a\\b",
+        "pröject",
+        "a b",
+        "key\n"
+      })
+  void rejectsAnInvalidProjectKey(String projectKey) throws IOException {
+    HandoffRejectedException e =
+        assertThrows(
+            HandoffRejectedException.class, () -> storage.store(projectKey, SHA1, "a", in("x")));
+    assertEquals(400, e.status());
+    assertThrows(HandoffRejectedException.class, () -> storage.list(projectKey, SHA1));
+    assertFalse(Files.exists(root) && listRecursively(root).size() > 0);
+  }
+
+  @Test
+  void rejectsANullProjectKey() {
+    assertThrows(HandoffRejectedException.class, () -> storage.store(null, SHA1, "a", in("x")));
+  }
+
+  @Test
+  void rejectsAProjectKeyWhoseDirectoryNameWouldBeTooLong() throws Exception {
+    String fits = "k".repeat(255);
+    storage.store(fits, SHA1, "a", in("x"));
+
+    HandoffRejectedException e =
+        assertThrows(
+            HandoffRejectedException.class,
+            () -> storage.store("k".repeat(254) + ":", SHA1, "a", in("x")));
+    assertEquals(400, e.status());
+  }
+
+  // --- limits -------------------------------------------------------------------------------
+
+  @Test
+  void acceptsAFileOfExactlyTheMaximumSize() throws Exception {
+    CiHandoffStorageService limited = service(Map.of("chillcode.ci.handoff.maxFileSize", "8"));
+
+    assertEquals(8, limited.store("project", SHA1, "a", in(new byte[8])).size());
+  }
+
+  @Test
+  void rejectsAFileOneByteOverTheMaximumWithoutLeavingAPartialFile() throws Exception {
+    CiHandoffStorageService limited = service(Map.of("chillcode.ci.handoff.maxFileSize", "8"));
+    limited.store("project", SHA1, "a", in("old"));
+
+    HandoffRejectedException e =
+        assertThrows(
+            HandoffRejectedException.class,
+            () -> limited.store("project", SHA1, "a", in(new byte[9])));
+
+    assertEquals(413, e.status());
+    assertEquals(List.of(), temporaryFiles());
+    try (HandoffDownload kept = limited.open("project", SHA1, "a").get()) {
+      assertEquals("old", new String(kept.content().readAllBytes(), StandardCharsets.UTF_8));
+    }
+  }
+
+  @Test
+  void enforcesTheDefaultFileSizeAtItsBoundary() throws Exception {
+    long max = CiHandoffStorageService.DEFAULT_MAX_FILE_SIZE;
+
+    assertEquals(max, storage.store("project", SHA1, "max", new ZeroStream(max)).size());
+    HandoffRejectedException e =
+        assertThrows(
+            HandoffRejectedException.class,
+            () -> storage.store("project", SHA1, "over", new ZeroStream(max + 1)));
+    assertEquals(413, e.status());
+    assertEquals(List.of(), temporaryFiles());
+  }
+
+  @Test
+  void acceptsExactlyTheMaximumNumberOfFilesPerCommitAndRejectsOneMore() throws Exception {
+    CiHandoffStorageService limited =
+        service(Map.of("chillcode.ci.handoff.maxFilesPerCommit", "3"));
+    limited.store("project", SHA1, "f1", in("1"));
+    limited.store("project", SHA1, "f2", in("2"));
+    limited.store("project", SHA1, "f3", in("3"));
+
+    HandoffRejectedException e =
+        assertThrows(
+            HandoffRejectedException.class, () -> limited.store("project", SHA1, "f4", in("4")));
+
+    assertEquals(413, e.status());
+    assertEquals(3, limited.list("project", SHA1).size());
+    assertEquals(List.of(), temporaryFiles());
+    // Overwriting at the limit needs no free slot, and another commit has its own budget.
+    limited.store("project", SHA1, "f3", in("3b"));
+    limited.store("project", SHA256, "f4", in("4"));
+  }
+
+  @Test
+  void enforcesTheDefaultFileCountAtItsBoundary() throws Exception {
+    for (int i = 0; i < CiHandoffStorageService.DEFAULT_MAX_FILES_PER_COMMIT; i++) {
+      storage.store("project", SHA1, "f" + i, in("x"));
+    }
+
+    assertEquals(
+        413,
+        assertThrows(
+                HandoffRejectedException.class,
+                () -> storage.store("project", SHA1, "one-more", in("x")))
+            .status());
+  }
+
+  @Test
+  void acceptsExactlyTheMaximumBytesPerCommitAndRejectsOneMore() throws Exception {
+    CiHandoffStorageService limited =
+        service(Map.of("chillcode.ci.handoff.maxBytesPerCommit", "10"));
+    limited.store("project", SHA1, "a", in(new byte[6]));
+    limited.store("project", SHA1, "b", in(new byte[4]));
+
+    HandoffRejectedException e =
+        assertThrows(
+            HandoffRejectedException.class,
+            () -> limited.store("project", SHA1, "c", in(new byte[1])));
+
+    assertEquals(413, e.status());
+    assertEquals(List.of(), temporaryFiles());
+    assertEquals(2, limited.list("project", SHA1).size());
+    // Replacing a file only counts the replacement: 6 + 4 -> 6 + 4 fits, 6 + 5 does not.
+    limited.store("project", SHA1, "b", in(new byte[4]));
+    assertEquals(
+        413,
+        assertThrows(
+                HandoffRejectedException.class,
+                () -> limited.store("project", SHA1, "b", in(new byte[5])))
+            .status());
+    try (HandoffDownload kept = limited.open("project", SHA1, "b").get()) {
+      assertEquals(4, kept.content().readAllBytes().length);
+    }
+  }
+
+  @Test
+  void removesThePartialFileWhenTheUploadAborts() throws Exception {
+    storage.store("project", SHA1, "a", in("old"));
+
+    assertThrows(
+        IOException.class, () -> storage.store("project", SHA1, "a", new FailingStream(5000)));
+
+    assertEquals(List.of(), temporaryFiles());
+    try (HandoffDownload kept = storage.open("project", SHA1, "a").get()) {
+      assertEquals("old", new String(kept.content().readAllBytes(), StandardCharsets.UTF_8));
+    }
+    assertThrows(
+        IOException.class, () -> storage.store("project", SHA1, "b", new FailingStream(10)));
+    assertEquals(
+        List.of("a"), storage.list("project", SHA1).stream().map(HandoffEntry::name).toList());
+  }
+
+  // --- TTL ----------------------------------------------------------------------------------
+
+  @Test
+  void hidesAFileTheMomentItExpires() throws Exception {
+    storage.store("project", SHA1, "a", in("x"));
+
+    clock.set(T0.plus(Duration.ofHours(48)).minusMillis(1));
+    assertTrue(storage.open("project", SHA1, "a").isPresent());
+    assertEquals(1, storage.list("project", SHA1).size());
+
+    clock.set(T0.plus(Duration.ofHours(48)));
+    assertTrue(storage.open("project", SHA1, "a").isEmpty());
+    assertEquals(List.of(), storage.list("project", SHA1));
+  }
+
+  @Test
+  void sweepsExpiredFilesOnTheNextUploadAndRemovesEmptyDirectories() throws Exception {
+    storage.store("old-project", SHA1, "a", in("x"));
+    storage.store("old-project", SHA256, "b", in("y"));
+    clock.advance(Duration.ofHours(1));
+    storage.store("fresh-project", SHA1, "c", in("z"));
+
+    clock.set(T0.plus(Duration.ofHours(48)));
+    assertTrue(Files.exists(root.resolve("old-project/" + SHA1 + "/a")));
+    storage.store("another", SHA1, "d", in("w"));
+
+    assertFalse(Files.exists(root.resolve("old-project")));
+    assertTrue(Files.exists(root.resolve("fresh-project/" + SHA1 + "/c")));
+    assertTrue(Files.exists(root.resolve("another/" + SHA1 + "/d")));
+    assertTrue(Files.isDirectory(root));
+  }
+
+  @Test
+  void sweepsOnlyInsideTheRoot() throws Exception {
+    Path outside = temp.resolve("mutation-reports").resolve("project");
+    Path outsideFile = outside.resolve("main").resolve("current.json.gz");
+    Files.createDirectories(outsideFile.getParent());
+    Files.writeString(outsideFile, "mutation report");
+    storage.store("project", SHA1, "a", in("x"));
+
+    clock.set(T0.plus(Duration.ofDays(30)));
+    storage.sweepExpired();
+
+    assertTrue(Files.exists(outsideFile));
+    assertFalse(Files.exists(root.resolve("project")));
+    assertTrue(Files.isDirectory(root));
+  }
+
+  @Test
+  void neverFollowsASymlinkInsideTheRoot() throws Exception {
+    // A directory outside the root, shaped like an expired handoff entry.
+    Path outside = temp.resolve("outside");
+    Path victimDir = outside.resolve(SHA1);
+    Files.createDirectories(victimDir);
+    Files.writeString(victimDir.resolve("a"), "precious");
+    Files.writeString(
+        victimDir.resolve(".a.meta"), "{\"sha256\":\"x\",\"size\":8,\"uploadedAt\":0}");
+    Files.createDirectories(root);
+    Path link = root.resolve("linked-project");
+    Files.createSymbolicLink(link, outside);
+    Path fileLinkDir = root.resolve("p2").resolve(SHA1);
+    Files.createDirectories(fileLinkDir);
+    Files.createSymbolicLink(fileLinkDir.resolve("a"), victimDir.resolve("a"));
+    Files.writeString(
+        fileLinkDir.resolve(".a.meta"), "{\"sha256\":\"x\",\"size\":8,\"uploadedAt\":0}");
+
+    clock.set(T0.plus(Duration.ofDays(30)));
+    storage.sweepExpired();
+
+    assertEquals("precious", Files.readString(victimDir.resolve("a")));
+    assertTrue(Files.exists(victimDir.resolve(".a.meta")));
+    assertTrue(Files.isSymbolicLink(link));
+    assertTrue(storage.open("linked-project", SHA1, "a").isEmpty());
+    assertEquals(List.of(), storage.list("linked-project", SHA1));
+    assertTrue(storage.open("p2", SHA1, "a").isEmpty());
+    assertThrows(IOException.class, () -> storage.store("linked-project", SHA1, "b", in("x")));
+    assertFalse(Files.exists(victimDir.resolve("b")));
+    assertEquals("precious", Files.readString(victimDir.resolve("a")));
+  }
+
+  @Test
+  void refusesToWriteThroughASymlinkedCommitDirectory() throws Exception {
+    Path outside = temp.resolve("outside-commit");
+    Files.createDirectories(outside);
+    Files.createDirectories(root.resolve("project"));
+    Files.createSymbolicLink(root.resolve("project").resolve(SHA1), outside);
+
+    assertThrows(IOException.class, () -> storage.store("project", SHA1, "a", in("x")));
+    assertEquals(List.of(), listRecursively(outside));
+  }
+
+  @Test
+  void sweepsStaleTemporaryOrphanAndCorruptEntries() throws Exception {
+    storage.store("project", SHA1, "keep", in("x"));
+    Path dir = root.resolve("project").resolve(SHA1);
+    Files.writeString(dir.resolve(".lost.123.tmp"), "partial");
+    Files.writeString(dir.resolve("orphan"), "no metadata");
+    Files.writeString(dir.resolve("corrupt"), "data");
+    Files.writeString(dir.resolve(".corrupt.meta"), "not json");
+    Files.writeString(dir.resolve(".gone.meta"), "{\"sha256\":\"x\",\"size\":1,\"uploadedAt\":0}");
+
+    assertTrue(storage.open("project", SHA1, "corrupt").isEmpty());
+    assertTrue(storage.open("project", SHA1, "orphan").isEmpty());
+    assertEquals(
+        List.of("keep"), storage.list("project", SHA1).stream().map(HandoffEntry::name).toList());
+
+    // Files the clock has not aged past the TTL are left alone (they may be in flight).
+    storage.sweepExpired();
+    assertTrue(Files.exists(dir.resolve(".lost.123.tmp")));
+    assertTrue(Files.exists(dir.resolve("orphan")));
+    assertFalse(Files.exists(dir.resolve(".gone.meta")));
+
+    clock.set(Instant.now().plus(Duration.ofDays(3)));
+    storage.sweepExpired();
+    assertEquals(List.of(), listRecursively(root));
+  }
+
+  @Test
+  void boundsTheWorkOfOneSweep() throws Exception {
+    storage.store("p1", SHA1, "a", in("x"));
+    storage.store("p2", SHA1, "a", in("x"));
+    storage.store("p3", SHA1, "a", in("x"));
+    clock.set(T0.plus(Duration.ofDays(3)));
+
+    assertEquals(1, storage.sweepExpired(1));
+    assertEquals(2, storage.sweepExpired(CiHandoffStorageService.MAX_SWEEP_ENTRIES));
+    assertEquals(0, storage.sweepExpired());
+    assertEquals(10_000, CiHandoffStorageService.MAX_SWEEP_ENTRIES);
+  }
+
+  @Test
+  void sweepingAMissingRootIsANoOp() throws Exception {
+    assertEquals(0, storage.sweepExpired());
+    assertFalse(Files.exists(root));
+  }
+
+  // --- helpers ------------------------------------------------------------------------------
+
+  List<Path> temporaryFiles() throws IOException {
+    return listRecursively(root).stream()
+        .filter(p -> p.getFileName().toString().endsWith(".tmp"))
+        .toList();
+  }
+
+  static List<Path> listRecursively(Path dir) throws IOException {
+    if (!Files.exists(dir)) {
+      return List.of();
+    }
+    try (Stream<Path> walk = Files.walk(dir)) {
+      return walk.filter(p -> !p.equals(dir)).toList();
+    }
+  }
+
+  static InputStream in(String s) {
+    return in(s.getBytes(StandardCharsets.UTF_8));
+  }
+
+  static InputStream in(byte[] bytes) {
+    return new ByteArrayInputStream(bytes);
+  }
+
+  static String sha256(byte[] bytes) throws NoSuchAlgorithmException {
+    return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+  }
+
+  static Configuration config(Map<String, String> values) {
+    return new Configuration() {
+      @Override
+      public Optional<String> get(String key) {
+        return Optional.ofNullable(values.get(key));
+      }
+
+      @Override
+      public boolean hasKey(String key) {
+        return values.containsKey(key);
+      }
+
+      @Override
+      public String[] getStringArray(String key) {
+        return new String[0];
+      }
+    };
+  }
+
+  /** A clock tests can move. */
+  static final class MutableClock extends Clock {
+    private Instant now;
+
+    MutableClock(Instant now) {
+      this.now = now;
+    }
+
+    void set(Instant instant) {
+      now = instant;
+    }
+
+    void advance(Duration duration) {
+      now = now.plus(duration);
+    }
+
+    @Override
+    public ZoneId getZone() {
+      return ZoneOffset.UTC;
+    }
+
+    @Override
+    public Clock withZone(ZoneId zone) {
+      return this;
+    }
+
+    @Override
+    public Instant instant() {
+      return now;
+    }
+  }
+
+  /** {@code length} zero bytes without allocating them. */
+  static final class ZeroStream extends InputStream {
+    private long remaining;
+
+    ZeroStream(long length) {
+      this.remaining = length;
+    }
+
+    @Override
+    public int read() {
+      if (remaining <= 0) {
+        return -1;
+      }
+      remaining--;
+      return 0;
+    }
+
+    @Override
+    public int read(byte[] b, int off, int len) {
+      if (remaining <= 0) {
+        return -1;
+      }
+      int n = (int) Math.min(len, remaining);
+      java.util.Arrays.fill(b, off, off + n, (byte) 0);
+      remaining -= n;
+      return n;
+    }
+  }
+
+  /** Delivers {@code before} bytes, then fails like a dropped connection. */
+  static final class FailingStream extends InputStream {
+    private int before;
+
+    FailingStream(int before) {
+      this.before = before;
+    }
+
+    @Override
+    public int read() throws IOException {
+      if (before-- <= 0) {
+        throw new IOException("connection reset");
+      }
+      return 'x';
+    }
+  }
+}
