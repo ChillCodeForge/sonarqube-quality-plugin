@@ -87,7 +87,10 @@ class MutationStateStorageTest {
         storage.storeState("proj", "feature/x", "pit-history.bin", bytes(content));
 
     Path file =
-        root.resolve("proj").resolve("feature_x").resolve("state").resolve("pit-history.bin");
+        root.resolve("@mutation-state")
+            .resolve("proj")
+            .resolve("feature_2fx")
+            .resolve("pit-history.bin");
     assertArrayEquals(content, Files.readAllBytes(file));
     assertEquals(file, storage.findState("proj", "feature/x", "pit-history.bin"));
     assertEquals("proj", stored.projectKey());
@@ -189,7 +192,7 @@ class MutationStateStorageTest {
   void aDirectoryWithTheStateNameIsNoState(@TempDir Path root) throws Exception {
     MutationReportStorageService storage = storage(root, null);
     Files.createDirectories(
-        root.resolve("proj").resolve("main").resolve("state").resolve("s.json"));
+        root.resolve("@mutation-state").resolve("proj").resolve("main").resolve("s.json"));
 
     assertNull(storage.findState("proj", "main", "s.json"));
   }
@@ -264,7 +267,11 @@ class MutationStateStorageTest {
     storage.storeState("proj", "../../etc", "s.json", bytes("x".getBytes()));
 
     assertEquals(
-        List.of(root.resolve("proj").resolve(".._.._etc").resolve("state").resolve("s.json")),
+        List.of(
+            root.resolve("@mutation-state")
+                .resolve("proj")
+                .resolve(".._2f.._2fetc")
+                .resolve("s.json")),
         filesUnder(root));
   }
 
@@ -320,5 +327,105 @@ class MutationStateStorageTest {
     assertArrayEquals(
         "raw".getBytes(),
         Files.readAllBytes(storage.findState("proj", "pull-12", "current.json.gz")));
+  }
+
+  @Test
+  void aStateFileNamedLikeAReportNeverTriggersTheReportCleanup(@TempDir Path root)
+      throws Exception {
+    MutationReportStorageService storage = storage(root, null);
+    Path report = storage.storeReport(report("proj", "pull-12"));
+    storage.storeState("proj", "pull-12", "current.json.gz", bytes("raw".getBytes()));
+    FileTime old = FileTime.fromMillis(System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000);
+    Files.setLastModifiedTime(storage.findState("proj", "pull-12", "current.json.gz"), old);
+
+    storage.cleanupOldPRReports();
+
+    assertTrue(Files.exists(report), "a fresh report stays although an old state file matches");
+    assertNotNull(storage.findState("proj", "pull-12", "current.json.gz"));
+  }
+
+  @Test
+  void keepsProjectsThatSanitizeToTheSameDirectoryApart(@TempDir Path root) throws Exception {
+    MutationReportStorageService storage = storage(root, null);
+    storage.storeState("a:b", "main", "s.json", bytes("colon".getBytes()));
+    storage.storeState("a_b", "main", "s.json", bytes("underscore".getBytes()));
+
+    assertArrayEquals(
+        "colon".getBytes(), Files.readAllBytes(storage.findState("a:b", "main", "s.json")));
+    assertArrayEquals(
+        "underscore".getBytes(), Files.readAllBytes(storage.findState("a_b", "main", "s.json")));
+    assertEquals(
+        root.resolve("@mutation-state/a_3ab/main/s.json"),
+        storage.findState("a:b", "main", "s.json"));
+    assertEquals(
+        root.resolve("@mutation-state/a_5fb/main/s.json"),
+        storage.findState("a_b", "main", "s.json"));
+  }
+
+  @Test
+  void keepsBranchesThatSanitizeToTheSameDirectoryApart(@TempDir Path root) throws Exception {
+    MutationReportStorageService storage = storage(root, null);
+    storage.storeState("proj", "feature/x", "s.json", bytes("slash".getBytes()));
+    storage.storeState("proj", "feature_x", "s.json", bytes("underscore".getBytes()));
+    storage.storeState("proj", "feature:x", "s.json", bytes("colon".getBytes()));
+
+    assertArrayEquals(
+        "slash".getBytes(), Files.readAllBytes(storage.findState("proj", "feature/x", "s.json")));
+    assertArrayEquals(
+        "underscore".getBytes(),
+        Files.readAllBytes(storage.findState("proj", "feature_x", "s.json")));
+    assertArrayEquals(
+        "colon".getBytes(), Files.readAllBytes(storage.findState("proj", "feature:x", "s.json")));
+    assertEquals(3, filesUnder(root).size());
+  }
+
+  @Test
+  void acceptsSegmentsUpToTheFileSystemLimit(@TempDir Path root) throws Exception {
+    MutationReportStorageService storage = storage(root, null);
+    String project = "p".repeat(255);
+    String branch = "b".repeat(252) + "/";
+
+    storage.storeState(project, branch, "s.json", bytes("x".getBytes()));
+
+    assertNotNull(storage.findState(project, branch, "s.json"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {256, 1000})
+  void refusesAnOverLongBranchOrProjectAsInvalid(int length, @TempDir Path root) {
+    MutationReportStorageService storage = storage(root, null);
+    String tooLong = "x".repeat(length);
+    // 253 characters plus one escaped slash (3 characters) end at 256 as well.
+    String escapedTooLong = "x".repeat(253) + "/";
+
+    for (String[] key :
+        new String[][] {
+          {tooLong, "main"}, {"proj", tooLong}, {"proj", escapedTooLong}, {escapedTooLong, "main"}
+        }) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> storage.storeState(key[0], key[1], "s.json", bytes("x".getBytes())));
+      assertThrows(
+          IllegalArgumentException.class, () -> storage.findState(key[0], key[1], "s.json"));
+    }
+    assertDoesNotThrow(() -> assertEquals(List.of(), filesUnder(root)));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"", ".", "..", "..."})
+  void refusesAnEmptyOrDotOnlyProject(String project, @TempDir Path root) {
+    MutationReportStorageService storage = storage(root, null);
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> storage.storeState(project, "main", "s.json", bytes("x".getBytes())));
+  }
+
+  @Test
+  void refusesAMissingProjectOrBranch(@TempDir Path root) {
+    MutationReportStorageService storage = storage(root, null);
+
+    assertThrows(IllegalArgumentException.class, () -> storage.findState(null, "main", "s.json"));
+    assertThrows(IllegalArgumentException.class, () -> storage.findState("proj", null, "s.json"));
   }
 }

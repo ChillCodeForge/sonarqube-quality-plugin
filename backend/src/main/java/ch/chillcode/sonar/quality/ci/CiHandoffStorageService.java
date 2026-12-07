@@ -1,5 +1,6 @@
 package ch.chillcode.sonar.quality.ci;
 
+import ch.chillcode.sonar.quality.storage.PathSegments;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -66,7 +67,6 @@ public class CiHandoffStorageService {
   private static final Pattern COMMIT = Pattern.compile("[0-9a-f]{40}([0-9a-f]{24})?");
   private static final Pattern NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
   private static final Pattern PROJECT_KEY = Pattern.compile("[A-Za-z0-9_.:-]+");
-  private static final int MAX_SEGMENT_LENGTH = 255;
   private static final String META_SUFFIX = ".meta";
   private static final String TMP_SUFFIX = ".tmp";
   private static final String FIELD_SHA256 = "sha256";
@@ -503,8 +503,9 @@ public class CiHandoffStorageService {
 
   /**
    * The directory name of a project: SonarQube's key alphabet with {@code _} and {@code :} escaped
-   * as {@code _5f} and {@code _3a}. The mapping is injective, so two projects never share a
-   * directory (a plain replacement would map {@code a:b} and {@code a_b} to the same one).
+   * as {@code _5f} and {@code _3a} by {@link PathSegments#escape}. The mapping is injective, so two
+   * projects never share a directory (a plain replacement would map {@code a:b} and {@code a_b} to
+   * the same one).
    */
   static String projectSegment(String projectKey) throws HandoffRejectedException {
     if (projectKey == null
@@ -512,8 +513,8 @@ public class CiHandoffStorageService {
         || projectKey.chars().allMatch(c -> c == '.')) {
       throw new HandoffRejectedException(400, "projectKey is not a valid SonarQube project key");
     }
-    String segment = projectKey.replace("_", "_5f").replace(":", "_3a");
-    if (segment.length() > MAX_SEGMENT_LENGTH) {
+    String segment = PathSegments.escape(projectKey);
+    if (segment.length() > PathSegments.MAX_LENGTH) {
       throw new HandoffRejectedException(400, "projectKey is too long");
     }
     return segment;

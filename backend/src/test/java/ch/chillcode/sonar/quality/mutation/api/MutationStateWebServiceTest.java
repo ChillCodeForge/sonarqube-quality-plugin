@@ -298,7 +298,11 @@ class MutationStateWebServiceTest {
     assertEquals(200, statusOf(upload(storage, "../../x", "s.json", "x".getBytes())));
 
     assertEquals(
-        List.of(root.resolve("proj").resolve(".._.._x").resolve("state").resolve("s.json")),
+        List.of(
+            root.resolve("@mutation-state")
+                .resolve("proj")
+                .resolve(".._2f.._2fx")
+                .resolve("s.json")),
         storedFiles());
   }
 
@@ -402,7 +406,7 @@ class MutationStateWebServiceTest {
     assertEquals("main", json(up).get("branch").asText());
     assertEquals(200, statusOf(download(storage, "main", "s.json")));
     assertEquals(200, statusOf(download(storage, "", "s.json")));
-    assertTrue(Files.isRegularFile(root.resolve("proj/main/state/s.json")));
+    assertTrue(Files.isRegularFile(root.resolve("@mutation-state/proj/main/s.json")));
   }
 
   @Test
@@ -452,5 +456,61 @@ class MutationStateWebServiceTest {
     Files.write(root.resolve("proj/main/current.json.gz"), new byte[] {1, 2, 3});
 
     assertEquals(404, download(storage, "main", "current.json.gz").status());
+  }
+
+  @Test
+  void projectsThatSanitizeAlikeCannotReadEachOthersState() throws Exception {
+    MutationReportStorageService storage = storage(1024);
+    LocalConnector both = scanner("a:b", "a_b");
+    call(action(storage, UPLOAD), request(both, "a:b", null, "s.json", "colon".getBytes()));
+
+    RecordingResponse other =
+        call(action(storage, DOWNLOAD), request(both, "a_b", null, "s.json", null));
+    RecordingResponse own =
+        call(action(storage, DOWNLOAD), request(both, "a:b", null, "s.json", null));
+
+    assertEquals(404, other.status());
+    assertArrayEquals("colon".getBytes(), own.bodyBytes());
+  }
+
+  @Test
+  void branchesThatSanitizeAlikeKeepSeparateState() throws Exception {
+    MutationReportStorageService storage = storage(1024);
+    upload(storage, "feature/x", "s.json", "slash".getBytes());
+    upload(storage, "feature_x", "s.json", "underscore".getBytes());
+
+    assertArrayEquals("slash".getBytes(), download(storage, "feature/x", "s.json").bodyBytes());
+    assertArrayEquals(
+        "underscore".getBytes(), download(storage, "feature_x", "s.json").bodyBytes());
+  }
+
+  @Test
+  void answersBadRequestNotAServerErrorForAnOverLongBranch() throws Exception {
+    MutationReportStorageService storage = storage(1024);
+    String branch = "x".repeat(253) + "/";
+
+    RecordingResponse up = upload(storage, branch, "s.json", "x".getBytes());
+    RecordingResponse down = download(storage, branch, "s.json");
+
+    assertEquals(400, up.status());
+    assertTrue(up.body().startsWith("Bad Request: "), up.body());
+    assertEquals(400, down.status());
+    assertEquals(List.of(), storedFiles());
+  }
+
+  @Test
+  void answersBadRequestNotAServerErrorForAnOverLongProject() throws Exception {
+    MutationReportStorageService storage = storage(1024);
+    String project = "p".repeat(256);
+    LocalConnector connector = scanner(project);
+
+    RecordingResponse up =
+        call(action(storage, UPLOAD), request(connector, project, null, "s.json", new byte[] {1}));
+    RecordingResponse down =
+        call(action(storage, DOWNLOAD), request(connector, project, null, "s.json", null));
+
+    assertEquals(400, up.status());
+    assertEquals(400, down.status());
+    assertEquals(List.of(), storedFiles());
   }
 }

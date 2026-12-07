@@ -1,6 +1,7 @@
 package ch.chillcode.sonar.quality.mutation.storage;
 
 import ch.chillcode.sonar.quality.mutation.model.NormalizedMutationReport;
+import ch.chillcode.sonar.quality.storage.PathSegments;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import java.io.IOException;
@@ -35,6 +36,7 @@ public class MutationReportStorageService {
   private long maxStateSize;
 
   private static final String FILE_NAME = "current.json.gz";
+  private static final int REPORT_DEPTH = 3;
   private static final String DEFAULT_ROOT = "/opt/sonarqube/mutation-reports";
   private static final long DEFAULT_MAX_REPORT_SIZE = 50L * 1024 * 1024; // 50MB
 
@@ -89,8 +91,13 @@ public class MutationReportStorageService {
    */
   private static final Pattern STATE_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,63}");
 
-  /** The directory inside a project's branch directory that holds its raw state files. */
-  static final String STATE_DIR = "state";
+  /**
+   * The directory below the storage root that holds every raw state file, as {@code
+   * <root>/@mutation-state/<project>/<branch>/<name>} with both segments encoded by {@link
+   * PathSegments#escape}. {@code @} is outside {@link #sanitize}'s output, so no report directory
+   * can be named like it, and report cleanup never reaches a state file.
+   */
+  static final String STATE_ROOT = "@mutation-state";
 
   /** What a stored raw state file is: its identity, byte size, SHA-256 (hex) and write time. */
   public record StoredState(
@@ -120,8 +127,8 @@ public class MutationReportStorageService {
    * size limit, or when the stream fails, the temporary file is removed and the previous state
    * stays.
    *
-   * @throws IllegalArgumentException for an invalid name, or a project/branch that {@link
-   *     #sanitize} refuses
+   * @throws IllegalArgumentException for an invalid name, or an empty, dot-only or over-long
+   *     project key or branch
    * @throws StateTooLargeException when the content exceeds {@link #getMaxStateSize()}
    */
   public StoredState storeState(String projectKey, String branch, String name, InputStream content)
@@ -137,8 +144,8 @@ public class MutationReportStorageService {
       Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
       LOG.info(
           "Stored mutation state: project={}, branch={}, name={}, size={} bytes",
-          sanitize(projectKey),
-          sanitize(branch),
+          dir.getParent().getFileName(),
+          dir.getFileName(),
           name,
           size);
       return new StoredState(
@@ -165,10 +172,25 @@ public class MutationReportStorageService {
           "Invalid state name: expected " + STATE_NAME.pattern() + " (1-64 characters)");
     }
     return storageRoot
-        .resolve(sanitize(projectKey))
-        .resolve(sanitize(branch))
-        .resolve(STATE_DIR)
+        .resolve(STATE_ROOT)
+        .resolve(stateSegment(projectKey, "project key"))
+        .resolve(stateSegment(branch, "branch"))
         .resolve(name);
+  }
+
+  /**
+   * One injectively encoded directory name; empty, dot-only and over-long values are refused with
+   * an {@link IllegalArgumentException}, which the web service answers with 400.
+   */
+  private static String stateSegment(String value, String what) {
+    if (value == null || value.isEmpty() || value.chars().allMatch(c -> c == '.')) {
+      throw new IllegalArgumentException("Invalid " + what);
+    }
+    String segment = PathSegments.escape(value);
+    if (segment.length() > PathSegments.MAX_LENGTH) {
+      throw new IllegalArgumentException("The " + what + " is too long");
+    }
+    return segment;
   }
 
   private long copyLimited(InputStream content, Path temp, MessageDigest digest)
@@ -272,7 +294,9 @@ public class MutationReportStorageService {
       return;
     }
     try {
-      Files.walk(storageRoot)
+      // Reports sit exactly at <root>/<project>/<branch>/current.json.gz. Deeper files, such as a
+      // state file that happens to carry the same name, are never reports.
+      Files.walk(storageRoot, REPORT_DEPTH)
           .filter(Files::isRegularFile)
           .filter(path -> FILE_NAME.equals(path.getFileName().toString()))
           .forEach(this::checkAndDeleteOldPRReport);

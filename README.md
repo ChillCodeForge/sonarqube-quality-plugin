@@ -182,7 +182,7 @@ Incremental mutation runs keep a tool-native state file between runs, for exampl
 
 - `name` is one file name matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; anything else, including path separators, `..` or a leading dot, answers 400.
 - An upload replaces only the file with the same project, branch and name, atomically: a reader sees the old or the new file, never a mix. Other branches and names are untouched.
-- Files live under `<storage>/<project>/<branch>/state/<name>`. Deleting the branch's report (`delete`) or the pull-request report cleanup never removes state files.
+- Files live under `<storage>/@mutation-state/<project>/<branch>/<name>` (with the default storage `/opt/sonarqube/mutation-reports/@mutation-state/...`). Project key and branch are encoded injectively, like the CI handoff's project directory: letters, digits, `.` and `-` stay, every other UTF-8 byte (including `_`) becomes `_` plus two hex digits, so `a:b`/`a_b` and `feature/x`/`feature_x` never share a file. Empty, dot-only or over-long values (encoded segment above 255 characters) answer 400. Deleting the branch's report (`delete`) or the pull-request report cleanup never removes state files.
 - `state_download` streams the stored bytes as `application/octet-stream` with their SHA-256 in the `X-Content-SHA256` header, or answers 404.
 - The upload streams to a temporary file. Above `chillcode.mutation.state.maxSize` (default 64 MiB) it answers 413 and leaves no partial file.
 
