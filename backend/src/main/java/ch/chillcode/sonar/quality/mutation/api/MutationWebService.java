@@ -41,6 +41,8 @@ public class MutationWebService implements WebService {
   static final String PARAM_NAME = "name";
   static final String PARAM_STATE = "state";
   static final String HEADER_SHA256 = "X-Content-SHA256";
+  static final String NOT_FOUND = "Not Found";
+  static final String BAD_REQUEST = "Bad Request: ";
   static final String DESC_STATE_NAME =
       "Tool-native state file name, e.g. stryker-incremental.json or pit-history.bin"
           + " (pattern [A-Za-z0-9][A-Za-z0-9._-]{0,63})";
@@ -263,7 +265,7 @@ public class MutationWebService implements WebService {
     if (status == 200) {
       return true;
     }
-    writeText(response, 404, "Not Found");
+    writeText(response, 404, NOT_FOUND);
     return false;
   }
 
@@ -342,7 +344,7 @@ public class MutationWebService implements WebService {
     } catch (MutationReportRejectedException e) {
       reject(response, projectKey, branch, e.getMessage());
     } catch (IOException e) {
-      writeText(response, 400, "Bad Request: " + e.getMessage());
+      writeText(response, 400, BAD_REQUEST + e.getMessage());
     }
   }
 
@@ -380,7 +382,7 @@ public class MutationWebService implements WebService {
 
     NormalizedMutationReport report = storage.loadReport(projectKey, branch);
     if (report == null) {
-      writeText(response, 404, "Not Found");
+      writeText(response, 404, NOT_FOUND);
       return;
     }
 
@@ -483,7 +485,9 @@ public class MutationWebService implements WebService {
       return name;
     }
     writeText(
-        response, 400, "Bad Request: invalid state name, expected [A-Za-z0-9][A-Za-z0-9._-]{0,63}");
+        response,
+        400,
+        BAD_REQUEST + "invalid state name, expected [A-Za-z0-9][A-Za-z0-9._-]{0,63}");
     return null;
   }
 
@@ -497,11 +501,12 @@ public class MutationWebService implements WebService {
     if (name == null) {
       return;
     }
-    try (InputStream state = request.paramAsInputStream(PARAM_STATE)) {
-      if (state == null) {
-        writeText(response, 400, "Bad Request: multipart part 'state' is required");
-        return;
-      }
+    InputStream state = request.paramAsInputStream(PARAM_STATE);
+    if (state == null) {
+      writeText(response, 400, BAD_REQUEST + "multipart part 'state' is required");
+      return;
+    }
+    try (state) {
       MutationReportStorageService.StoredState stored =
           storage.storeState(projectKey, branch, name, state);
       try (JsonWriter json = response.newJsonWriter()) {
@@ -517,7 +522,7 @@ public class MutationWebService implements WebService {
     } catch (MutationReportStorageService.StateTooLargeException e) {
       writeText(response, 413, "Payload Too Large: " + e.getMessage());
     } catch (IllegalArgumentException e) {
-      writeText(response, 400, "Bad Request: " + e.getMessage());
+      writeText(response, 400, BAD_REQUEST + e.getMessage());
     }
   }
 
@@ -535,11 +540,11 @@ public class MutationWebService implements WebService {
     try {
       file = storage.findState(projectKey, branch, name);
     } catch (IllegalArgumentException e) {
-      writeText(response, 400, "Bad Request: " + e.getMessage());
+      writeText(response, 400, BAD_REQUEST + e.getMessage());
       return;
     }
     if (file == null) {
-      writeText(response, 404, "Not Found");
+      writeText(response, 404, NOT_FOUND);
       return;
     }
     // One open file for digest and body: an atomic replacement during the download leaves this
@@ -559,7 +564,7 @@ public class MutationWebService implements WebService {
           response.stream().setMediaType("application/octet-stream").setStatus(200).output();
       Channels.newInputStream(channel).transferTo(output);
     } catch (NoSuchFileException e) {
-      writeText(response, 404, "Not Found");
+      writeText(response, 404, NOT_FOUND);
     }
   }
 
