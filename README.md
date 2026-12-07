@@ -34,7 +34,7 @@ cd ../backend
 mvn clean verify package
 ```
 
-The artifact is `backend/target/sonarqube-quality-plugin-1.0.0-SNAPSHOT.jar`.
+The artifact is `backend/target/sonarqube-quality-plugin-1.1.0.jar`.
 
 ## Install or upgrade
 
@@ -63,6 +63,12 @@ Set these in `conf/sonar.properties`:
 | `chillcode.mutation.storage` | `/opt/sonarqube/mutation-reports` | Where the upload API stores reports. The measure computer always reads the default path, so moving it stops measures being published. |
 | `chillcode.mutation.maxReportSize` | `52428800` (50 MB) | Largest decompressed upload, in bytes. |
 | `chillcode.mutation.retention.prDays` | `14` | Read, but nothing runs the pull-request report cleanup yet, so it has no effect. |
+| `chillcode.mutation.state.maxSize` | `67108864` (64 MiB) | Largest raw mutation-state file `state_upload` accepts, in bytes. Larger uploads answer 413 and keep the stored file. |
+| `chillcode.ci.handoff.storage` | `/opt/sonarqube/mutation-reports/@ci-handoff` | Root of the CI handoff files. The default sits on the mutation volume; `@` never occurs in a mutation project directory, so the two cannot collide. |
+| `chillcode.ci.handoff.maxFileSize` | `33554432` (32 MiB) | Largest handoff file, in bytes. Larger uploads are cut off while streaming and answered 413. |
+| `chillcode.ci.handoff.maxFilesPerCommit` | `50` | Most live files per project and commit; one more is answered 413. Replacing a file needs no free slot. |
+| `chillcode.ci.handoff.maxBytesPerCommit` | `268435456` (256 MiB) | Most live bytes per project and commit; an upload that would pass it is answered 413. |
+| `chillcode.ci.handoff.ttlHours` | `48` | Hours a handoff file lives. Expired files are invisible at once and deleted by the sweep that runs on every upload. |
 
 ## CI upload
 
@@ -170,6 +176,65 @@ MUTATION_UPLOAD_TOKEN="$MUTATION_UPLOAD_TOKEN" ./scripts/upload-mutation-report.
 
 The helper sends the commit as a `commit` query parameter, which the server ignores. When `CI`, `SONAR_TOKEN` and `sonar-scanner` are all present it also runs a SonarScanner analysis of the current directory, passing `sonar.chillcode.mutation*` properties the plugin does not read; the measures come from the stored report either way.
 
+## Mutation state (incremental runs)
+
+Incremental mutation runs keep a tool-native state file between runs, for example Stryker's `stryker-incremental.json` or PIT's history file. The plugin stores that file per project and branch next to the reports, as opaque bytes, and returns it unchanged.
+
+- `name` is one file name matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; anything else, including path separators, `..` or a leading dot, answers 400.
+- An upload replaces only the file with the same project, branch and name, atomically: a reader sees the old or the new file, never a mix. Other branches and names are untouched.
+- Files live under `<storage>/@mutation-state/<project>/<branch>/<name>` (with the default storage `/opt/sonarqube/mutation-reports/@mutation-state/...`). Project key and branch are encoded injectively, like the CI handoff's project directory: letters, digits, `.` and `-` stay, every other UTF-8 byte (including `_`) becomes `_` plus two hex digits, so `a:b`/`a_b` and `feature/x`/`feature_x` never share a file. Empty, dot-only or over-long values (encoded segment above 255 characters) answer 400. Deleting the branch's report (`delete`) or the pull-request report cleanup never removes state files.
+- `state_download` streams the stored bytes as `application/octet-stream` with their SHA-256 in the `X-Content-SHA256` header, or answers 404.
+- The upload streams to a temporary file. Above `chillcode.mutation.state.maxSize` (default 64 MiB) it answers 413 and leaves no partial file.
+
+**Authorization:** both actions require SonarQube's "Execute Analysis" permission on that project (project permission or global). The plugin asks SonarQube itself through the local web-service connector, with the same call the scanner makes before pushing an analysis (`batch/project?key=`, only 200 allows), so the CI job's existing analysis token (`sonar_token`) is enough and no further token exists. A project analysis token passes only for its own project. On this instance the group `sonar-users` holds the global scan permission, so any logged-in user token currently passes for every project. An anonymous caller gets 401, a caller without the permission on that project 403; any error during the check also answers 403. The mutation upload token is not accepted here: it is global for every project.
+
+Accepted risk: a pull-request build of the same project holds the same analysis token and could overwrite a branch's state, which only skews the next incremental run's score. Mutation pipelines must therefore receive no secrets that pull-request builds do not already have, so a tampered state file (for example PIT's Java-serialized history) cannot reach additional secrets.
+
+```bash
+# Fetch the previous state; the first run of a branch has none (404) and runs in full.
+status=$(printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --silent --show-error -H @- \
+  -o /tmp/state.part -w '%{http_code}' \
+  "$SONAR_HOST_URL/api/chillcode_mutation/state_download?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}&name=stryker-incremental.json")
+case "$status" in
+  200) mv /tmp/state.part reports/stryker-incremental.json ;;
+  404) echo "No stored mutation state yet, running in full" ;;
+  *) echo "state_download failed with HTTP $status" >&2; exit 1 ;;
+esac
+
+# Store the new state after the run.
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
+  -H @- \
+  -F "state=@reports/stryker-incremental.json;type=application/octet-stream" \
+  "$SONAR_HOST_URL/api/chillcode_mutation/state_upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}&name=stryker-incremental.json"
+```
+
+The upload answers JSON with `projectKey`, `branch`, `name`, `size`, `sha256` and `updatedAt`; compare `sha256` with `X-Content-SHA256` of a later download to verify the round trip.
+
+## CI handoff (CI-Ablage)
+
+A CI stage that cannot mount the build's shared volume (for example a Windows exec runner) hands files such as coverage reports to a later stage of the same build through the plugin. Files are kept per project and commit and removed after the TTL (`chillcode.ci.handoff.ttlHours`, 48 hours by default); they are opaque bytes, stored and returned unchanged.
+
+Authentication is the build's own SonarQube token (`SONAR_TOKEN`): every handoff action requires the SonarQube permission **Execute Analysis** on the named project, the permission an analysis already needs. There is no extra token. Without a valid login the answer is 401, without Execute Analysis on that project 403. The plugin asks SonarQube itself (`batch/project`, the scanner's own bootstrap call), so project analysis tokens are limited to their project and a failed check is always 403. Note that on an instance where a group holds the global Execute Analysis permission, every member passes for every project. A project that does not exist in SonarQube yet (no project created and no analysis so far) answers 403, because SonarQube itself answers 404 for the unknown key; create the project or run its first analysis before using the handoff.
+
+`commit` is the full lowercase commit SHA (40 or 64 hex characters). `name` starts with a letter or digit and continues with letters, digits, `.`, `_` or `-` (at most 128 characters); uploading the same name again for the same commit replaces the file atomically, so a re-run build does not fail. Hand the token to curl on stdin (`-H @-`), never on the command line.
+
+```bash
+# Upload (Windows stage)
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
+  -H @- \
+  -F "file=@coverage/cobertura.xml" \
+  "$SONAR_HOST_URL/api/chillcode_ci/handoff_upload?projectKey=$PROJECT_KEY&commit=$DRONE_COMMIT_SHA&name=coverage-windows.xml"
+
+# List and download (analysis stage); compare the X-Content-SHA256 header if needed
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -H @- \
+  "$SONAR_HOST_URL/api/chillcode_ci/handoff_list?projectKey=$PROJECT_KEY&commit=$DRONE_COMMIT_SHA"
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -H @- \
+  -o coverage-windows.xml \
+  "$SONAR_HOST_URL/api/chillcode_ci/handoff_download?projectKey=$PROJECT_KEY&commit=$DRONE_COMMIT_SHA&name=coverage-windows.xml"
+```
+
+Limits (each answered 413, nothing partial is kept): one file at most `chillcode.ci.handoff.maxFileSize` (32 MiB), at most `chillcode.ci.handoff.maxFilesPerCommit` (50) files and `chillcode.ci.handoff.maxBytesPerCommit` (256 MiB) per project and commit.
+
 ## API
 
 | Endpoint | Purpose |
@@ -180,8 +245,13 @@ The helper sends the commit as a `commit` query parameter, which the server igno
 | `GET /api/chillcode_mutation/status?projectKey={key}&branch={branch}` | Return whether a report exists and its basic score data. |
 | `POST /api/chillcode_mutation/delete?projectKey={key}&branch={branch}` | Delete the stored report for a project/branch. Requires `Authorization: Bearer $MUTATION_UPLOAD_TOKEN`. |
 | `GET /api/chillcode_mutation/badge?projectKey={key}&branch={branch}` | Return a mutation-score SVG badge. |
+| `POST /api/chillcode_mutation/state_upload?projectKey={key}&branch={branch}&name={name}` | Store a raw mutation-tool state file (multipart part `state`) byte for byte, replacing only the same project, branch and name. Requires "Execute Analysis" on the project. |
+| `GET /api/chillcode_mutation/state_download?projectKey={key}&branch={branch}&name={name}` | Return the stored state file as `application/octet-stream` with header `X-Content-SHA256`; 404 when absent. Requires "Execute Analysis" on the project. |
+| `POST /api/chillcode_ci/handoff_upload?projectKey={key}&commit={sha}&name={name}` | Store a CI handoff file (`file` is required multipart data). Answers `name`, `size`, `sha256`, `expiresAt`. Requires Execute Analysis on the project. |
+| `GET /api/chillcode_ci/handoff_download?projectKey={key}&commit={sha}&name={name}` | Return the file as `application/octet-stream` with header `X-Content-SHA256`; 404 when absent or expired. Requires Execute Analysis on the project. |
+| `GET /api/chillcode_ci/handoff_list?projectKey={key}&commit={sha}` | List the live files (`name`, `size`, `sha256`, `uploadedAt`, `expiresAt`). Requires Execute Analysis on the project. |
 
-`branch` defaults to `main` when omitted. `download`, `summary` and `status` answer 404 unless the caller may browse the project in SonarQube; `badge` stays public so a README can embed it.
+`branch` defaults to `main` when omitted. `download`, `summary` and `status` answer 404 unless the caller may browse the project in SonarQube; `badge` stays public so a README can embed it. `state_upload` and `state_download` answer 401 to an anonymous caller and 403 without "Execute Analysis" on the project.
 
 ## Quality gate
 
@@ -201,7 +271,7 @@ bash -n scripts/normalize-mutation-report.sh scripts/upload-mutation-report.sh
 ## Repository layout
 
 ```text
-backend/     SonarQube plugin, API, storage, parser, metrics, and pages
+backend/     SonarQube plugin, API, storage, CI handoff, parser, metrics, and pages
 frontend/    React page extensions built into backend resources
 scripts/     Upload helper and mutation-report converters
 schemas/     Normalized report schema

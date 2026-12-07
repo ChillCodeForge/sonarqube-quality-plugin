@@ -1,5 +1,6 @@
 package ch.chillcode.sonar.quality.mutation.api;
 
+import ch.chillcode.sonar.quality.auth.ProjectScanPermission;
 import ch.chillcode.sonar.quality.mutation.model.NormalizedMutationReport;
 import ch.chillcode.sonar.quality.mutation.parser.MutationReportGuard;
 import ch.chillcode.sonar.quality.mutation.parser.MutationReportParser;
@@ -8,11 +9,19 @@ import ch.chillcode.sonar.quality.mutation.storage.MutationReportStorageService;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.zip.GZIPInputStream;
 import org.sonar.api.server.ws.LocalConnector;
 import org.sonar.api.server.ws.Request;
@@ -29,6 +38,14 @@ public class MutationWebService implements WebService {
   static final String PARAM_PROJECT_KEY = "projectKey";
   static final String PARAM_BRANCH = "branch";
   static final String PARAM_REPORT = "report";
+  static final String PARAM_NAME = "name";
+  static final String PARAM_STATE = "state";
+  static final String HEADER_SHA256 = "X-Content-SHA256";
+  static final String NOT_FOUND = "Not Found";
+  static final String BAD_REQUEST = "Bad Request: ";
+  static final String DESC_STATE_NAME =
+      "Tool-native state file name, e.g. stryker-incremental.json or pit-history.bin"
+          + " (pattern [A-Za-z0-9][A-Za-z0-9._-]{0,63})";
   static final String DESC_PROJECT_KEY = "SonarQube project key";
   static final String DESC_BRANCH = "Branch name (default: main)";
   static final String PROP_STATUS = "status";
@@ -151,6 +168,44 @@ public class MutationWebService implements WebService {
 
     badgeAction.createParam(PARAM_BRANCH).setRequired(false).setDescription(DESC_BRANCH);
 
+    // Raw mutation-tool state (incremental files) per project and branch
+    NewAction stateUploadAction =
+        controller
+            .createAction("state_upload")
+            .setDescription(
+                "Store a raw mutation-tool state file (opaque bytes, stored as-is) for a project"
+                    + " branch, replacing only the file of the same name. Requires 'Execute"
+                    + " Analysis' on the project.")
+            .setSince("1.1")
+            .setPost(true)
+            .setHandler(this::handleStateUpload);
+    stateUploadAction
+        .createParam(PARAM_PROJECT_KEY)
+        .setRequired(true)
+        .setDescription(DESC_PROJECT_KEY);
+    stateUploadAction.createParam(PARAM_BRANCH).setRequired(false).setDescription(DESC_BRANCH);
+    stateUploadAction.createParam(PARAM_NAME).setRequired(true).setDescription(DESC_STATE_NAME);
+    stateUploadAction
+        .createParam(PARAM_STATE)
+        .setRequired(true)
+        .setDescription("The state file as multipart data");
+
+    NewAction stateDownloadAction =
+        controller
+            .createAction("state_download")
+            .setDescription(
+                "Return a stored raw mutation-tool state file byte for byte, with its SHA-256 in"
+                    + " the X-Content-SHA256 header. Requires 'Execute Analysis' on the project.")
+            .setSince("1.1")
+            .setResponseExample(example("state_download.txt"))
+            .setHandler(this::handleStateDownload);
+    stateDownloadAction
+        .createParam(PARAM_PROJECT_KEY)
+        .setRequired(true)
+        .setDescription(DESC_PROJECT_KEY);
+    stateDownloadAction.createParam(PARAM_BRANCH).setRequired(false).setDescription(DESC_BRANCH);
+    stateDownloadAction.createParam(PARAM_NAME).setRequired(true).setDescription(DESC_STATE_NAME);
+
     controller.done();
   }
 
@@ -210,7 +265,7 @@ public class MutationWebService implements WebService {
     if (status == 200) {
       return true;
     }
-    writeText(response, 404, "Not Found");
+    writeText(response, 404, NOT_FOUND);
     return false;
   }
 
@@ -289,7 +344,7 @@ public class MutationWebService implements WebService {
     } catch (MutationReportRejectedException e) {
       reject(response, projectKey, branch, e.getMessage());
     } catch (IOException e) {
-      writeText(response, 400, "Bad Request: " + e.getMessage());
+      writeText(response, 400, BAD_REQUEST + e.getMessage());
     }
   }
 
@@ -327,7 +382,7 @@ public class MutationWebService implements WebService {
 
     NormalizedMutationReport report = storage.loadReport(projectKey, branch);
     if (report == null) {
-      writeText(response, 404, "Not Found");
+      writeText(response, 404, NOT_FOUND);
       return;
     }
 
@@ -408,6 +463,108 @@ public class MutationWebService implements WebService {
           .prop(PROP_PROJECT_KEY, projectKey)
           .prop(PROP_BRANCH, branch)
           .endObject();
+    }
+  }
+
+  /**
+   * The caller's project, after checking it may execute analysis there; {@code null} when the
+   * answer (401/403) has been written.
+   */
+  private static String authorizedScanProject(Request request, Response response)
+      throws IOException {
+    String projectKey = request.mandatoryParam(PARAM_PROJECT_KEY);
+    return ProjectScanPermission.authorize(request.localConnector(), response, projectKey)
+        ? projectKey
+        : null;
+  }
+
+  /** The state name, or {@code null} after answering 400 for an invalid one. */
+  private static String stateNameOf(Request request, Response response) throws IOException {
+    String name = request.mandatoryParam(PARAM_NAME);
+    if (MutationReportStorageService.isValidStateName(name)) {
+      return name;
+    }
+    writeText(
+        response,
+        400,
+        BAD_REQUEST + "invalid state name, expected [A-Za-z0-9][A-Za-z0-9._-]{0,63}");
+    return null;
+  }
+
+  private void handleStateUpload(Request request, Response response) throws Exception {
+    String projectKey = authorizedScanProject(request, response);
+    if (projectKey == null) {
+      return;
+    }
+    String branch = branchOf(request);
+    String name = stateNameOf(request, response);
+    if (name == null) {
+      return;
+    }
+    InputStream state = request.paramAsInputStream(PARAM_STATE);
+    if (state == null) {
+      writeText(response, 400, BAD_REQUEST + "multipart part 'state' is required");
+      return;
+    }
+    try (state) {
+      MutationReportStorageService.StoredState stored =
+          storage.storeState(projectKey, branch, name, state);
+      try (JsonWriter json = response.newJsonWriter()) {
+        json.beginObject()
+            .prop(PROP_PROJECT_KEY, stored.projectKey())
+            .prop(PROP_BRANCH, stored.branch())
+            .prop(PARAM_NAME, stored.name())
+            .prop("size", stored.size())
+            .prop("sha256", stored.sha256())
+            .prop("updatedAt", stored.updatedAt().toString())
+            .endObject();
+      }
+    } catch (MutationReportStorageService.StateTooLargeException e) {
+      writeText(response, 413, "Payload Too Large: " + e.getMessage());
+    } catch (IllegalArgumentException e) {
+      writeText(response, 400, BAD_REQUEST + e.getMessage());
+    }
+  }
+
+  private void handleStateDownload(Request request, Response response) throws Exception {
+    String projectKey = authorizedScanProject(request, response);
+    if (projectKey == null) {
+      return;
+    }
+    String branch = branchOf(request);
+    String name = stateNameOf(request, response);
+    if (name == null) {
+      return;
+    }
+    Path file;
+    try {
+      file = storage.findState(projectKey, branch, name);
+    } catch (IllegalArgumentException e) {
+      writeText(response, 400, BAD_REQUEST + e.getMessage());
+      return;
+    }
+    if (file == null) {
+      writeText(response, 404, NOT_FOUND);
+      return;
+    }
+    // One open file for digest and body: an atomic replacement during the download leaves this
+    // reader on the old file, so header and bytes always belong together.
+    try (FileChannel channel =
+        FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+      MessageDigest digest = MutationReportStorageService.sha256();
+      ByteBuffer buffer = ByteBuffer.allocate(8192);
+      while (channel.read(buffer) != -1) {
+        buffer.flip();
+        digest.update(buffer);
+        buffer.clear();
+      }
+      channel.position(0);
+      response.setHeader(HEADER_SHA256, HexFormat.of().formatHex(digest.digest()));
+      OutputStream output =
+          response.stream().setMediaType("application/octet-stream").setStatus(200).output();
+      Channels.newInputStream(channel).transferTo(output);
+    } catch (NoSuchFileException e) {
+      writeText(response, 404, NOT_FOUND);
     }
   }
 

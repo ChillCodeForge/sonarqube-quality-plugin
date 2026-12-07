@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-artifact="backend/target/sonarqube-quality-plugin-1.0.0-SNAPSHOT.jar"
+artifact="backend/target/sonarqube-quality-plugin-1.1.0.jar"
 test -f "${artifact}"
 
 apk add --no-cache openssh-client >/dev/null
