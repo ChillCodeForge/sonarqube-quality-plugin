@@ -139,14 +139,17 @@ public class CiHandoffStorageService {
     Path dir = commitDir(projectKey, commit);
     checkName(name);
     sweepExpired();
-    synchronized (lock) {
-      checkFileCount(usage(dir, name));
-    }
-    createDirectories(dir);
     String id = UUID.randomUUID().toString();
     Path dataTmp = dir.resolve("." + name + "." + id + TMP_SUFFIX);
     Path metaTmp = dir.resolve("." + name + "." + id + META_SUFFIX + TMP_SUFFIX);
     try {
+      synchronized (lock) {
+        checkFileCount(usage(dir, name));
+        // Directories and the temporary file appear under the lock, so a concurrent sweep never
+        // sees (and removes) the still-empty directories of this upload.
+        createDirectories(dir);
+        Files.createFile(dataTmp);
+      }
       MessageDigest digest = digest("SHA-256");
       long size = copyLimited(content, dataTmp, digest);
       HandoffEntry entry = entry(name, size, HexFormat.of().formatHex(digest.digest()), now());
@@ -208,8 +211,9 @@ public class CiHandoffStorageService {
   }
 
   /**
-   * Deletes expired entries below the root, at most {@link #MAX_SWEEP_ENTRIES}. A storage that
-   * cannot be read fails the sweep, and with it the upload, instead of growing unnoticed.
+   * Deletes expired entries below the root, at most {@link #MAX_SWEEP_ENTRIES}. A root that cannot
+   * be read fails the sweep, and with it the upload, instead of growing unnoticed; an unreadable
+   * project or commit directory is logged and skipped.
    */
   public int sweepExpired() throws IOException {
     return sweepExpired(MAX_SWEEP_ENTRIES);
@@ -226,7 +230,11 @@ public class CiHandoffStorageService {
           break;
         }
         if (Files.isDirectory(project, NOFOLLOW)) {
-          deleted += sweepProject(project, limit - deleted);
+          try {
+            deleted += sweepProject(project, limit - deleted);
+          } catch (IOException e) {
+            skipped(project, e);
+          }
         }
       }
     }
@@ -243,12 +251,21 @@ public class CiHandoffStorageService {
         break;
       }
       if (Files.isDirectory(commit, NOFOLLOW)) {
-        deleted += sweepCommit(commit, budget - deleted);
-        deleteIfEmpty(commit);
+        try {
+          deleted += sweepCommit(commit, budget - deleted);
+          deleteIfEmpty(commit);
+        } catch (IOException e) {
+          skipped(commit, e);
+        }
       }
     }
     deleteIfEmpty(project);
     return deleted;
+  }
+
+  /** Only an unreadable root fails the sweep; an unreadable subtree is logged and left alone. */
+  private void skipped(Path dir, IOException e) {
+    LOG.warn("CI handoff sweep skipped {}: {}", root.relativize(dir), e.toString());
   }
 
   private int sweepCommit(Path dir, int budget) throws IOException {
@@ -282,8 +299,11 @@ public class CiHandoffStorageService {
       }
       return Files.deleteIfExists(path);
     }
-    boolean orphan = !file.startsWith(".") && !Files.exists(metaPath(dir, file), NOFOLLOW);
-    if ((orphan || file.endsWith(TMP_SUFFIX)) && isStale(path)) {
+    boolean hidden = file.startsWith(".");
+    boolean orphan = !hidden && !Files.exists(metaPath(dir, file), NOFOLLOW);
+    // Only the plugin's own temporary files are hidden; a visible "report.tmp" is a normal entry.
+    boolean temporary = hidden && file.endsWith(TMP_SUFFIX);
+    if ((orphan || temporary) && isStale(path)) {
       // deleteIfExists: a finished upload may have removed its temporary file meanwhile.
       Files.deleteIfExists(path);
       return true;
@@ -308,7 +328,8 @@ public class CiHandoffStorageService {
     }
   }
 
-  private static List<Path> children(Path dir) throws IOException {
+  /** The entries of a directory, sorted. Package-private as a seam for listing failures. */
+  List<Path> children(Path dir) throws IOException {
     List<Path> children = new ArrayList<>();
     try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
       stream.forEach(children::add);
@@ -407,7 +428,7 @@ public class CiHandoffStorageService {
   private long copyLimited(InputStream content, Path target, MessageDigest digest)
       throws IOException, HandoffRejectedException {
     long total = 0;
-    try (OutputStream out = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
+    try (OutputStream out = Files.newOutputStream(target, StandardOpenOption.WRITE)) {
       byte[] buffer = new byte[64 * 1024];
       int read;
       while ((read = content.read(buffer)) != -1) {
@@ -422,7 +443,7 @@ public class CiHandoffStorageService {
     return total;
   }
 
-  private void createDirectories(Path commitDir) throws IOException {
+  void createDirectories(Path commitDir) throws IOException {
     Files.createDirectories(root);
     createRealDirectory(commitDir.getParent());
     createRealDirectory(commitDir);

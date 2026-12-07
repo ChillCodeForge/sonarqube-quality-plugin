@@ -13,6 +13,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
@@ -25,6 +26,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -640,6 +642,301 @@ class CiHandoffStorageServiceTest {
   void sweepingAMissingRootIsANoOp() throws Exception {
     assertEquals(0, storage.sweepExpired());
     assertFalse(Files.exists(root));
+  }
+
+  // --- review round 1 -----------------------------------------------------------------------
+
+  @Test
+  void escapesBothSeparatorCharactersOfTheProjectKey() throws Exception {
+    assertEquals("a_3ab", CiHandoffStorageService.projectSegment("a:b"));
+    assertEquals("a_5fb", CiHandoffStorageService.projectSegment("a_b"));
+    assertEquals("a_5f3ab", CiHandoffStorageService.projectSegment("a_3ab"));
+    assertEquals("a_5f5fb", CiHandoffStorageService.projectSegment("a_5fb"));
+    assertEquals("plain-key.1", CiHandoffStorageService.projectSegment("plain-key.1"));
+  }
+
+  @Test
+  void mapsEveryShortKeyToItsOwnDirectory() throws Exception {
+    char[] alphabet = {'a', '_', ':', '5', 'f', '3'};
+    Map<String, String> owners = new HashMap<>();
+    List<String> keys = new java.util.ArrayList<>(List.of(""));
+    for (int length = 1; length <= 5; length++) {
+      List<String> longer = new java.util.ArrayList<>();
+      for (String prefix : keys) {
+        for (char c : alphabet) {
+          String key = prefix + c;
+          longer.add(key);
+          String segment = CiHandoffStorageService.projectSegment(key);
+          String previous = owners.putIfAbsent(segment, key);
+          assertTrue(previous == null, key + " and " + previous + " share " + segment);
+          assertEquals(key, decode(segment));
+        }
+      }
+      keys = longer;
+    }
+    assertEquals(6 + 36 + 216 + 1296 + 7776, owners.size());
+  }
+
+  @Test
+  void keepsProjectsApartWhoseKeysLookLikeEscapes() throws Exception {
+    storage.store("a:b", SHA1, "f", in("colon"));
+    storage.store("a_3ab", SHA1, "f", in("escaped colon"));
+    storage.store("a_b", SHA1, "f", in("underscore"));
+    storage.store("a_5fb", SHA1, "f", in("escaped underscore"));
+
+    assertEquals("colon", read(storage, "a:b"));
+    assertEquals("escaped colon", read(storage, "a_3ab"));
+    assertEquals("underscore", read(storage, "a_b"));
+    assertEquals("escaped underscore", read(storage, "a_5fb"));
+  }
+
+  @Test
+  void acceptsADirectoryNameOfExactly255AndRejects256Characters() throws Exception {
+    assertEquals(255, CiHandoffStorageService.projectSegment("k".repeat(252) + ":").length());
+    storage.store("k".repeat(252) + ":", SHA1, "a", in("x"));
+
+    HandoffRejectedException e =
+        assertThrows(
+            HandoffRejectedException.class,
+            () -> storage.store("k".repeat(253) + ":", SHA1, "a", in("x")));
+    assertEquals(400, e.status());
+    assertThrows(
+        HandoffRejectedException.class,
+        () -> CiHandoffStorageService.projectSegment("k".repeat(256)));
+  }
+
+  @Test
+  void aConcurrentUploadCannotExceedTheFileCount() throws Exception {
+    CiHandoffStorageService limited =
+        service(Map.of("chillcode.ci.handoff.maxFilesPerCommit", "1"));
+    InputStream racing = new RacingStream("first", () -> limited.store("p", SHA1, "b", in("x")));
+
+    HandoffRejectedException e =
+        assertThrows(HandoffRejectedException.class, () -> limited.store("p", SHA1, "a", racing));
+
+    assertEquals(413, e.status());
+    assertEquals(List.of("b"), limited.list("p", SHA1).stream().map(HandoffEntry::name).toList());
+    assertEquals(List.of(), temporaryFiles());
+  }
+
+  @Test
+  void aConcurrentUploadCannotExceedTheBytesPerCommit() throws Exception {
+    CiHandoffStorageService limited =
+        service(Map.of("chillcode.ci.handoff.maxBytesPerCommit", "10"));
+    InputStream racing =
+        new RacingStream("123456", () -> limited.store("p", SHA1, "b", in("abcdef")));
+
+    HandoffRejectedException e =
+        assertThrows(HandoffRejectedException.class, () -> limited.store("p", SHA1, "a", racing));
+
+    assertEquals(413, e.status());
+    assertEquals(List.of("b"), limited.list("p", SHA1).stream().map(HandoffEntry::name).toList());
+    assertEquals(List.of(), temporaryFiles());
+  }
+
+  @Test
+  void neverReadsThroughASymlinkedProjectDirectory() throws Exception {
+    Path outside = temp.resolve("outside-project");
+    liveEntryIn(outside.resolve(SHA1));
+    Files.createDirectories(root);
+    Files.createSymbolicLink(root.resolve("linked"), outside);
+
+    assertTrue(storage.open("linked", SHA1, "a").isEmpty());
+    assertEquals(List.of(), storage.list("linked", SHA1));
+  }
+
+  @Test
+  void neverReadsThroughASymlinkedCommitDirectory() throws Exception {
+    Path outside = temp.resolve("outside-commit-dir");
+    liveEntryIn(outside);
+    Files.createDirectories(root.resolve("project"));
+    Files.createSymbolicLink(root.resolve("project").resolve(SHA1), outside);
+
+    assertTrue(storage.open("project", SHA1, "a").isEmpty());
+    assertEquals(List.of(), storage.list("project", SHA1));
+  }
+
+  @Test
+  void neverSweepsASymlinkedFile() throws Exception {
+    Path target = temp.resolve("outside-file");
+    Files.writeString(target, "precious");
+    Files.setLastModifiedTime(target, FileTime.from(T0.minus(Duration.ofDays(30))));
+    Path dir = root.resolve("project").resolve(SHA1);
+    Files.createDirectories(dir);
+    Files.createSymbolicLink(dir.resolve("orphan-link"), target);
+
+    assertEquals(0, storage.sweepExpired());
+
+    assertTrue(Files.isSymbolicLink(dir.resolve("orphan-link")));
+    assertEquals("precious", Files.readString(target));
+  }
+
+  @Test
+  void neverSweepsAVisibleFileWhoseNameEndsInTmp() throws Exception {
+    storage.store("project", SHA1, "report.tmp", in("x"));
+    Path file = root.resolve("project").resolve(SHA1).resolve("report.tmp");
+    Files.setLastModifiedTime(file, FileTime.from(T0.minus(Duration.ofDays(30))));
+    Path foreignHidden = file.resolveSibling(".keep");
+    Files.writeString(foreignHidden, "not ours");
+    Files.setLastModifiedTime(foreignHidden, FileTime.from(T0.minus(Duration.ofDays(30))));
+
+    clock.advance(Duration.ofHours(1));
+    storage.sweepExpired();
+
+    assertTrue(storage.open("project", SHA1, "report.tmp").isPresent());
+    assertTrue(Files.exists(foreignHidden));
+  }
+
+  @Test
+  void aSweepCannotRemoveTheDirectoryOfAnUploadBeingPrepared() throws Exception {
+    AtomicReference<Throwable> sweepFailure = new AtomicReference<>();
+    HookedStorage hooked = new HookedStorage(root, clock);
+    hooked.afterDirectories =
+        () -> {
+          // Another upload's sweep starts right after this upload created its directories.
+          Thread sweeper =
+              new Thread(
+                  () -> {
+                    try {
+                      hooked.sweepExpired();
+                    } catch (Throwable t) {
+                      sweepFailure.set(t);
+                    }
+                  });
+          sweeper.start();
+          awaitBlockedOrDone(sweeper);
+          hooked.sweeper = sweeper;
+        };
+
+    hooked.store("project", SHA1, "a", in("x"));
+    hooked.sweeper.join(10_000);
+
+    assertEquals(null, sweepFailure.get());
+    assertEquals(1, hooked.list("project", SHA1).size());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"broken", "broken/" + SHA1})
+  void skipsAnUnreadableSubtreeAndKeepsUploading(String unreadable) throws Exception {
+    HookedStorage hooked = new HookedStorage(root, clock);
+    hooked.store("broken", SHA1, "a", in("x"));
+    hooked.store("expired", SHA1, "a", in("x"));
+    clock.set(T0.plus(Duration.ofDays(3)));
+    hooked.unreadable = root.resolve(unreadable);
+
+    hooked.store("fresh", SHA1, "a", in("x"));
+
+    assertFalse(Files.exists(root.resolve("expired")));
+    assertTrue(Files.exists(root.resolve("broken/" + SHA1 + "/a")));
+    assertEquals(1, hooked.list("fresh", SHA1).size());
+  }
+
+  @Test
+  void stillSweepsTheOtherCommitsOfAProjectWithOneUnreadableCommit() throws Exception {
+    HookedStorage hooked = new HookedStorage(root, clock);
+    hooked.store("project", SHA1, "a", in("x"));
+    hooked.store("project", SHA256, "a", in("x"));
+    clock.set(T0.plus(Duration.ofDays(3)));
+    hooked.unreadable = root.resolve("project").resolve(SHA1);
+
+    assertEquals(1, hooked.sweepExpired());
+
+    assertTrue(Files.exists(root.resolve("project/" + SHA1 + "/a")));
+    assertFalse(Files.exists(root.resolve("project/" + SHA256)));
+  }
+
+  @Test
+  void failsTheUploadWhenTheRootCannotBeRead() throws Exception {
+    HookedStorage hooked = new HookedStorage(root, clock);
+    Files.createDirectories(root);
+    hooked.unreadable = root;
+
+    assertThrows(IOException.class, () -> hooked.store("project", SHA1, "a", in("x")));
+  }
+
+  static void awaitBlockedOrDone(Thread thread) {
+    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+    while (System.nanoTime() < deadline) {
+      Thread.State state = thread.getState();
+      if (state == Thread.State.BLOCKED || state == Thread.State.TERMINATED) {
+        return;
+      }
+      Thread.onSpinWait();
+    }
+    throw new AssertionError("sweeper neither blocked nor finished");
+  }
+
+  void liveEntryIn(Path dir) throws IOException {
+    Files.createDirectories(dir);
+    Files.writeString(dir.resolve("a"), "outside data");
+    Files.writeString(
+        dir.resolve(".a.meta"),
+        "{\"sha256\":\"x\",\"size\":12,\"uploadedAt\":" + T0.toEpochMilli() + "}");
+  }
+
+  static String read(CiHandoffStorageService service, String projectKey) throws Exception {
+    try (HandoffDownload download = service.open(projectKey, SHA1, "f").get()) {
+      return new String(download.content().readAllBytes(), StandardCharsets.UTF_8);
+    }
+  }
+
+  /** Inverse of the project segment encoding, to prove it loses nothing. */
+  static String decode(String segment) {
+    return segment.replace("_3a", ":").replace("_5f", "_");
+  }
+
+  /** Storage with seams for directory listing failures and a hook after directory creation. */
+  static final class HookedStorage extends CiHandoffStorageService {
+    Path unreadable;
+    Runnable afterDirectories = () -> {};
+    Thread sweeper;
+
+    HookedStorage(Path root, Clock clock) {
+      super(config(Map.of(CiHandoffStorageService.KEY_STORAGE, root.toString())), clock);
+    }
+
+    @Override
+    List<Path> children(Path dir) throws IOException {
+      if (dir.equals(unreadable)) {
+        throw new java.nio.file.AccessDeniedException(dir.toString());
+      }
+      return super.children(dir);
+    }
+
+    @Override
+    void createDirectories(Path commitDir) throws IOException {
+      super.createDirectories(commitDir);
+      afterDirectories.run();
+    }
+  }
+
+  /** Runs another upload on the first read, after this upload's pre-check and before its commit. */
+  static final class RacingStream extends InputStream {
+    interface Upload {
+      void run() throws Exception;
+    }
+
+    private final InputStream content;
+    private Upload other;
+
+    RacingStream(String content, Upload other) {
+      this.content = in(content);
+      this.other = other;
+    }
+
+    @Override
+    public int read() throws IOException {
+      if (other != null) {
+        Upload upload = other;
+        other = null;
+        try {
+          upload.run();
+        } catch (Exception e) {
+          throw new IOException(e);
+        }
+      }
+      return content.read();
+    }
   }
 
   // --- helpers ------------------------------------------------------------------------------
