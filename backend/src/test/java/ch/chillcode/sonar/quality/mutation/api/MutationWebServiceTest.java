@@ -244,7 +244,11 @@ class MutationWebServiceTest {
     summary.setTimeout(0);
     summary.setIgnored(0);
     report.setSummary(summary);
-    org.mockito.Mockito.when(storage.loadReport("proj1", "main")).thenReturn(report);
+    org.mockito.Mockito.when(storage.loadToolReports("proj1", "main"))
+        .thenReturn(
+            List.of(
+                new MutationReportStorageService.ToolReport(
+                    "pitest-java", report, java.time.Instant.EPOCH)));
 
     RecordingResponse res2 = new RecordingResponse();
     summaryAction.handler().handle(req, res2);
@@ -319,7 +323,8 @@ class MutationWebServiceTest {
     assertTrue(res.body().contains("\"status\":\"ok\""));
     assertTrue(res.body().contains("\"projectKey\":\"proj1\""));
     assertTrue(res.body().contains("\"branch\":\"main\""));
-    org.mockito.Mockito.verify(storage).storeReport(org.mockito.ArgumentMatchers.any());
+    org.mockito.Mockito.verify(storage)
+        .storeReport(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
   }
 
   @ParameterizedTest
@@ -642,7 +647,7 @@ class MutationWebServiceTest {
     assertEquals("text/plain", response.mediaType());
     assertTrue(response.body().startsWith("Bad Request: "));
     org.mockito.Mockito.verify(storage, org.mockito.Mockito.never())
-        .storeReport(org.mockito.ArgumentMatchers.any());
+        .storeReport(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
   }
 
   @Test
@@ -668,7 +673,8 @@ class MutationWebServiceTest {
 
     org.mockito.ArgumentCaptor<NormalizedMutationReport> stored =
         org.mockito.ArgumentCaptor.forClass(NormalizedMutationReport.class);
-    org.mockito.Mockito.verify(storage).storeReport(stored.capture());
+    org.mockito.Mockito.verify(storage)
+        .storeReport(stored.capture(), org.mockito.ArgumentMatchers.any());
     assertEquals("proj1", stored.getValue().getProject());
     assertEquals("main", stored.getValue().getBranch());
     assertTrue(response.body().contains("\"branch\":\"main\""));
@@ -707,7 +713,7 @@ class MutationWebServiceTest {
             + " timeouts or crashed, not that the tests decided the mutants",
         response.body());
     org.mockito.Mockito.verify(storage, org.mockito.Mockito.never())
-        .storeReport(org.mockito.ArgumentMatchers.any());
+        .storeReport(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
   }
 
   private static RecordingResponse upload(MutationReportStorageService storage, String report)
@@ -743,7 +749,8 @@ class MutationWebServiceTest {
 
     org.mockito.ArgumentCaptor<NormalizedMutationReport> stored =
         org.mockito.ArgumentCaptor.forClass(NormalizedMutationReport.class);
-    org.mockito.Mockito.verify(storage).storeReport(stored.capture());
+    org.mockito.Mockito.verify(storage)
+        .storeReport(stored.capture(), org.mockito.ArgumentMatchers.any());
     assertEquals(0, stored.getValue().getSummary().getTimeout());
     assertEquals(0.0, stored.getValue().getSummary().getScore(), 0.001);
     assertTrue(response.body().contains("\"mutationScore\":0.0"), response.body());
@@ -767,7 +774,7 @@ class MutationWebServiceTest {
             + " rebuilt from them",
         response.body());
     org.mockito.Mockito.verify(storage, org.mockito.Mockito.never())
-        .storeReport(org.mockito.ArgumentMatchers.any());
+        .storeReport(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
   }
 
   @Test
@@ -784,6 +791,6 @@ class MutationWebServiceTest {
         response.body().contains("status outside the documented list (missing 1)"),
         response.body());
     org.mockito.Mockito.verify(storage, org.mockito.Mockito.never())
-        .storeReport(org.mockito.ArgumentMatchers.any());
+        .storeReport(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
   }
 }

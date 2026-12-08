@@ -41,4 +41,52 @@ megalinter:
   osvScannerVersion: v2.2.3
 
 standards:
-  ref: standards-v1.4.5
+  ref: standards-v1.8.0
+
+# SonarQube analysis of main and pull requests through the versioned sonar-v1
+# bundle (pull requests since 0.9.0). The keys reproduce the former direct
+# sonar-scanner call one to one (same project key, name, sources, tests,
+# binaries, reports and exclusions); see .drone.yml analysis pipeline.
+sonar:
+  projectKey: sonarqube-quality-plugin
+  artifactVersion: '0.9.0'
+  backend: cli
+  projectName: SonarQube Quality Plugin
+  sources:
+    - backend/src/main/java
+    - frontend/src
+    - scripts
+  tests:
+    - backend/src/test
+    - scripts/tests
+    - frontend/src
+  testInclusions:
+    - '**/*Test.java'
+    - '**/test_*.py'
+    - 'frontend/src/**/*.test.ts'
+    - 'frontend/src/**/*.test.tsx'
+    - 'frontend/src/**/*.spec.ts'
+    - 'frontend/src/**/*.spec.tsx'
+  exclusions:
+    - 'frontend/node_modules/**'
+    - 'backend/target/**'
+    - 'frontend/dist/**'
+    - 'scripts/tests/**'
+    - 'frontend/src/**/*.test.ts'
+    - 'frontend/src/**/*.test.tsx'
+    - 'frontend/src/**/*.spec.ts'
+    - 'frontend/src/**/*.spec.tsx'
+    - '.cache/**'
+    - '.chillcode-standards/**'
+    - '.chillcode-quality-reports/**'
+  javaBinaries:
+    - backend/target/classes
+  javaTestBinaries:
+    - backend/target/test-classes
+  reports:
+    jacocoXml:
+      - backend/target/site/jacoco/jacoco.xml
+    lcov:
+      - frontend/coverage/lcov.info
+    pythonXml:
+      - python-coverage.xml
