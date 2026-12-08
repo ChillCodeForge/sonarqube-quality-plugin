@@ -63,6 +63,7 @@ Set these in `conf/sonar.properties`:
 | `chillcode.mutation.storage` | `/opt/sonarqube/mutation-reports` | Where the upload API stores reports. The measure computer always reads the default path, so moving it stops measures being published. |
 | `chillcode.mutation.maxReportSize` | `52428800` (50 MB) | Largest decompressed upload, in bytes. |
 | `chillcode.mutation.retention.prDays` | `14` | Read, but nothing runs the pull-request report cleanup yet, so it has no effect. |
+| `chillcode.mutation.toolRetentionDays` | `14` | How many days a tool's report may be older than the branch's newest tool report and still count in the aggregate (see "Reports per tool"). |
 | `chillcode.mutation.state.maxSize` | `67108864` (64 MiB) | Largest raw mutation-state file `state_upload` accepts, in bytes. Larger uploads answer 413 and keep the stored file. |
 | `chillcode.ci.handoff.storage` | `/opt/sonarqube/mutation-reports/@ci-handoff` | Root of the CI handoff files. The default sits on the mutation volume; `@` never occurs in a mutation project directory, so the two cannot collide. |
 | `chillcode.ci.handoff.maxFileSize` | `33554432` (32 MiB) | Largest handoff file, in bytes. Larger uploads are cut off while streaming and answered 413. |
@@ -176,6 +177,17 @@ MUTATION_UPLOAD_TOKEN="$MUTATION_UPLOAD_TOKEN" ./scripts/upload-mutation-report.
 
 The helper sends the commit as a `commit` query parameter, which the server ignores. When `CI`, `SONAR_TOKEN` and `sonar-scanner` are all present it also runs a SonarScanner analysis of the current directory, passing `sonar.chillcode.mutation*` properties the plugin does not read; the measures come from the stored report either way.
 
+## Reports per tool
+
+A branch keeps one report per mutation tool, so a repository whose CI uploads twice per run (for example PIT for the backend and Stryker for the frontend) shows both, not only the last upload.
+
+- Each upload is stored under a tool name: the optional `tool` parameter (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, otherwise 400 and nothing stored) or, without it, a name derived from the report: its tool plus the sorted languages of its files, lower case, for example `pitest-java`, `stryker-typescript` or `stryker-python` (a mutmut report converted to Stryker JSON). Characters outside the name alphabet become `_`; a report without a usable tool name is `unknown`. The upload's JSON answer names the tool it was stored under (`tool`). An upload replaces only that tool's report; when it names its tool explicitly it also replaces a report stored without a name under its derived name, so a client that starts sending `tool` does not count twice.
+- Files: `<storage>/<project>/<branch>/tools/<tool>.json.gz`, written to a temporary file and moved into place atomically.
+- `download`, `summary`, `status`, `badge` and the Sonar measures read the aggregate of the branch's tools: files and mutants side by side, counts summed and the score recomputed over all mutants with the same formula as a single tool's. A single tool reads exactly as before. `summary` adds a per-tool breakdown `tools` (tool name, report tool, language, `updatedAt`, score and counts per tool); with several tools its `tool` and `language` list the distinct values, comma-separated.
+- Stale tools: a tool report stored more than `chillcode.mutation.toolRetentionDays` (default 14) days before the branch's newest tool report is ignored by all reads but kept on disk, so a tool that stopped uploading drops out of the numbers instead of freezing them. It counts again with its next upload. To remove it at once, call `delete` with its `tool`.
+- Legacy reports (plugin 1.1.0 and older, `<storage>/<project>/<branch>/current.json.gz`) are read as one tool under their derived name until that tool uploads again, which removes the legacy file; no migration is needed. An unreadable report file is skipped with a warning.
+- `delete` without `tool` removes every tool report of the branch (the legacy one included); with `tool` only that tool's. The pull-request report cleanup removes all tool reports of a `pull-<n>`/`PR-<n>` branch once its newest one is older than `chillcode.mutation.retention.prDays`; it never enters a root whose name starts with `@` (mutation state, CI handoff).
+
 ## Mutation state (incremental runs)
 
 Incremental mutation runs keep a tool-native state file between runs, for example Stryker's `stryker-incremental.json` or PIT's history file. The plugin stores that file per project and branch next to the reports, as opaque bytes, and returns it unchanged.
@@ -239,11 +251,11 @@ Limits (each answered 413, nothing partial is kept): one file at most `chillcode
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /api/chillcode_mutation/upload?projectKey={key}&branch={branch}` | Store a gzip-compressed Stryker JSON, PITest XML, cargo-mutants outcomes, mutant session, or normalized report. `report` is required multipart data. Requires `Authorization: Bearer $MUTATION_UPLOAD_TOKEN`. |
-| `GET /api/chillcode_mutation/download?projectKey={key}&branch={branch}` | Return the stored normalized report. |
-| `GET /api/chillcode_mutation/summary?projectKey={key}&branch={branch}` | Return mutation score and aggregate counts. |
+| `POST /api/chillcode_mutation/upload?projectKey={key}&branch={branch}[&tool={tool}]` | Store a gzip-compressed Stryker JSON, PITest XML, cargo-mutants outcomes, mutant session, or normalized report as the report of one tool (see "Reports per tool"). `report` is required multipart data. Requires `Authorization: Bearer $MUTATION_UPLOAD_TOKEN`. |
+| `GET /api/chillcode_mutation/download?projectKey={key}&branch={branch}` | Return the normalized report aggregated over the branch's tools. |
+| `GET /api/chillcode_mutation/summary?projectKey={key}&branch={branch}` | Return mutation score and aggregate counts, plus the per-tool breakdown `tools`. |
 | `GET /api/chillcode_mutation/status?projectKey={key}&branch={branch}` | Return whether a report exists and its basic score data. |
-| `POST /api/chillcode_mutation/delete?projectKey={key}&branch={branch}` | Delete the stored report for a project/branch. Requires `Authorization: Bearer $MUTATION_UPLOAD_TOKEN`. |
+| `POST /api/chillcode_mutation/delete?projectKey={key}&branch={branch}[&tool={tool}]` | Delete the stored reports of a project/branch, or only one tool's. Requires `Authorization: Bearer $MUTATION_UPLOAD_TOKEN`. |
 | `GET /api/chillcode_mutation/badge?projectKey={key}&branch={branch}` | Return a mutation-score SVG badge. |
 | `POST /api/chillcode_mutation/state_upload?projectKey={key}&branch={branch}&name={name}` | Store a raw mutation-tool state file (multipart part `state`) byte for byte, replacing only the same project, branch and name. Requires "Execute Analysis" on the project. |
 | `GET /api/chillcode_mutation/state_download?projectKey={key}&branch={branch}&name={name}` | Return the stored state file as `application/octet-stream` with header `X-Content-SHA256`; 404 when absent. Requires "Execute Analysis" on the project. |

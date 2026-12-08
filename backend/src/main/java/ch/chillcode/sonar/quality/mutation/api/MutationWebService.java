@@ -2,6 +2,7 @@ package ch.chillcode.sonar.quality.mutation.api;
 
 import ch.chillcode.sonar.quality.auth.ProjectScanPermission;
 import ch.chillcode.sonar.quality.mutation.model.NormalizedMutationReport;
+import ch.chillcode.sonar.quality.mutation.parser.MutationReportAggregator;
 import ch.chillcode.sonar.quality.mutation.parser.MutationReportGuard;
 import ch.chillcode.sonar.quality.mutation.parser.MutationReportParser;
 import ch.chillcode.sonar.quality.mutation.parser.MutationReportRejectedException;
@@ -22,6 +23,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.zip.GZIPInputStream;
 import org.sonar.api.server.ws.LocalConnector;
 import org.sonar.api.server.ws.Request;
@@ -40,6 +42,7 @@ public class MutationWebService implements WebService {
   static final String PARAM_REPORT = "report";
   static final String PARAM_NAME = "name";
   static final String PARAM_STATE = "state";
+  static final String PARAM_TOOL = "tool";
   static final String HEADER_SHA256 = "X-Content-SHA256";
   static final String NOT_FOUND = "Not Found";
   static final String BAD_REQUEST = "Bad Request: ";
@@ -54,6 +57,10 @@ public class MutationWebService implements WebService {
   static final String PROP_HAS_REPORT = "hasReport";
   static final String PROP_MUTATION_SCORE = "mutationScore";
   static final String PROP_TOTAL_MUTANTS = "totalMutants";
+  static final String PROP_TOOL = "tool";
+  static final String DESC_TOOL =
+      "Tool name the report is kept under (pattern [A-Za-z0-9][A-Za-z0-9._-]{0,63}); default:"
+          + " the report's tool and file languages, e.g. pitest-java or stryker-typescript";
 
   private final MutationReportParser parser;
   private final MutationReportStorageService storage;
@@ -95,6 +102,13 @@ public class MutationWebService implements WebService {
         .createParam(PARAM_REPORT)
         .setRequired(true)
         .setDescription("Mutation report JSON (gzipped)");
+
+    uploadAction
+        .createParam(PARAM_TOOL)
+        .setRequired(false)
+        .setSince("1.2")
+        .setDescription(
+            DESC_TOOL + ". Replaces only this tool's report; the branch's other tools stay.");
 
     // Download current report
     NewAction downloadAction =
@@ -142,7 +156,9 @@ public class MutationWebService implements WebService {
     NewAction deleteAction =
         controller
             .createAction("delete")
-            .setDescription("Delete mutation report for project/branch")
+            .setDescription(
+                "Delete the mutation reports of a project branch: every tool's, or only the"
+                    + " given tool's")
             .setSince("1.0")
             .setPost(true)
             .setHandler(this::handleDelete);
@@ -150,6 +166,12 @@ public class MutationWebService implements WebService {
     deleteAction.createParam(PARAM_PROJECT_KEY).setRequired(true).setDescription(DESC_PROJECT_KEY);
 
     deleteAction.createParam(PARAM_BRANCH).setRequired(false).setDescription(DESC_BRANCH);
+
+    deleteAction
+        .createParam(PARAM_TOOL)
+        .setRequired(false)
+        .setSince("1.2")
+        .setDescription("Only this tool's report (default: every tool's)");
 
     // SVG badge (shields.io style) - SonarQube's own project badge
     // endpoint only accepts a fixed whitelist of core metrics and
@@ -318,6 +340,11 @@ public class MutationWebService implements WebService {
     }
     String projectKey = request.mandatoryParam(PARAM_PROJECT_KEY);
     String branch = branchOf(request);
+    String tool = toolOf(request);
+    if (tool != null && !MutationReportStorageService.isValidTool(tool)) {
+      writeText(response, 400, BAD_REQUEST + INVALID_TOOL);
+      return;
+    }
 
     try {
       NormalizedMutationReport report = parser.parse(readReport(request), PARAM_REPORT);
@@ -330,13 +357,15 @@ public class MutationWebService implements WebService {
       // it again.
       report.setProject(projectKey);
       report.setBranch(branch);
-      storage.storeReport(report);
+      String storedTool = tool == null ? MutationReportStorageService.toolKeyOf(report) : tool;
+      storage.storeReport(report, storedTool);
 
       try (JsonWriter json = response.newJsonWriter()) {
         json.beginObject()
             .prop(PROP_STATUS, "ok")
             .prop(PROP_PROJECT_KEY, projectKey)
             .prop(PROP_BRANCH, branch)
+            .prop(PROP_TOOL, storedTool)
             .prop(PROP_MUTATION_SCORE, report.getSummary().getScore())
             .prop(PROP_TOTAL_MUTANTS, report.getSummary().getTotal())
             .endObject();
@@ -346,6 +375,14 @@ public class MutationWebService implements WebService {
     } catch (IOException e) {
       writeText(response, 400, BAD_REQUEST + e.getMessage());
     }
+  }
+
+  static final String INVALID_TOOL = "invalid tool name, expected [A-Za-z0-9][A-Za-z0-9._-]{0,63}";
+
+  /** The optional {@code tool} parameter; absent or empty means none. */
+  static String toolOf(Request request) {
+    String tool = request.param(PARAM_TOOL);
+    return tool == null || tool.isEmpty() ? null : tool;
   }
 
   /** The uploaded report, decompressed and within the configured size limit. */
@@ -400,30 +437,51 @@ public class MutationWebService implements WebService {
     }
     String branch = branchOf(request);
 
-    NormalizedMutationReport report = storage.loadReport(projectKey, branch);
-    if (report == null) {
+    List<MutationReportStorageService.ToolReport> tools =
+        storage.loadToolReports(projectKey, branch);
+    if (tools.isEmpty()) {
       try (JsonWriter json = response.newJsonWriter()) {
         json.beginObject().prop(PROP_HAS_REPORT, false).endObject();
       }
       return;
     }
+    NormalizedMutationReport report =
+        MutationReportAggregator.aggregate(
+            tools.stream().map(MutationReportStorageService.ToolReport::report).toList());
 
     try (JsonWriter json = response.newJsonWriter()) {
       json.beginObject()
           .prop(PROP_HAS_REPORT, true)
           .prop(PROP_PROJECT_KEY, projectKey)
-          .prop(PROP_BRANCH, branch)
-          .prop(PROP_MUTATION_SCORE, report.getSummary().getScore())
-          .prop(PROP_TOTAL_MUTANTS, report.getSummary().getTotal())
-          .prop("killedMutants", report.getSummary().getKilled())
-          .prop("survivedMutants", report.getSummary().getSurvived())
-          .prop("noCoverageMutants", report.getSummary().getNoCoverage())
-          .prop("timeoutMutants", report.getSummary().getTimeout())
-          .prop("ignoredMutants", report.getSummary().getIgnored())
-          .prop("tool", report.getTool())
-          .prop("language", report.getLanguage())
-          .endObject();
+          .prop(PROP_BRANCH, branch);
+      writeCounts(json, report.getSummary());
+      json.prop(PROP_TOOL, report.getTool()).prop(PROP_LANGUAGE, report.getLanguage());
+      // Per tool, in tool-name order; the totals above are their sum.
+      json.name("tools").beginArray();
+      for (MutationReportStorageService.ToolReport tool : tools) {
+        json.beginObject()
+            .prop(PROP_TOOL, tool.tool())
+            .prop("name", tool.report().getTool())
+            .prop(PROP_LANGUAGE, tool.report().getLanguage())
+            .prop("updatedAt", tool.updatedAt().toString());
+        writeCounts(json, tool.report().getSummary());
+        json.endObject();
+      }
+      json.endArray().endObject();
     }
+  }
+
+  static final String PROP_LANGUAGE = "language";
+
+  private static void writeCounts(
+      JsonWriter json, NormalizedMutationReport.MutationSummary summary) {
+    json.prop(PROP_MUTATION_SCORE, summary.getScore())
+        .prop(PROP_TOTAL_MUTANTS, summary.getTotal())
+        .prop("killedMutants", summary.getKilled())
+        .prop("survivedMutants", summary.getSurvived())
+        .prop("noCoverageMutants", summary.getNoCoverage())
+        .prop("timeoutMutants", summary.getTimeout())
+        .prop("ignoredMutants", summary.getIgnored());
   }
 
   private void handleStatus(Request request, Response response) throws Exception {
@@ -454,14 +512,23 @@ public class MutationWebService implements WebService {
     }
     String projectKey = request.mandatoryParam(PARAM_PROJECT_KEY);
     String branch = branchOf(request);
+    String tool = toolOf(request);
 
-    storage.deleteReport(projectKey, branch);
+    if (tool == null) {
+      storage.deleteReport(projectKey, branch);
+    } else if (MutationReportStorageService.isValidTool(tool)) {
+      storage.deleteReport(projectKey, branch, tool);
+    } else {
+      writeText(response, 400, BAD_REQUEST + INVALID_TOOL);
+      return;
+    }
 
     try (JsonWriter json = response.newJsonWriter()) {
       json.beginObject()
           .prop(PROP_STATUS, "deleted")
           .prop(PROP_PROJECT_KEY, projectKey)
           .prop(PROP_BRANCH, branch)
+          .prop(PROP_TOOL, tool)
           .endObject();
     }
   }

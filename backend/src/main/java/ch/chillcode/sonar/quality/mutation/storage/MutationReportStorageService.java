@@ -1,6 +1,7 @@
 package ch.chillcode.sonar.quality.mutation.storage;
 
 import ch.chillcode.sonar.quality.mutation.model.NormalizedMutationReport;
+import ch.chillcode.sonar.quality.mutation.parser.MutationReportAggregator;
 import ch.chillcode.sonar.quality.storage.PathSegments;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
@@ -16,8 +17,17 @@ import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 import org.sonar.api.config.Configuration;
@@ -33,6 +43,7 @@ public class MutationReportStorageService {
   private final ObjectMapper mapper;
   private long maxReportSize;
   private int prRetentionDays;
+  private int toolRetentionDays;
   private long maxStateSize;
 
   private static final String FILE_NAME = "current.json.gz";
@@ -49,6 +60,7 @@ public class MutationReportStorageService {
     this.mapper.registerModule(new JavaTimeModule());
     this.maxReportSize = DEFAULT_MAX_REPORT_SIZE;
     this.prRetentionDays = 14;
+    this.toolRetentionDays = DEFAULT_TOOL_RETENTION_DAYS;
     this.maxStateSize = DEFAULT_MAX_STATE_SIZE;
   }
 
@@ -75,6 +87,8 @@ public class MutationReportStorageService {
       this.maxReportSize =
           config.getLong("chillcode.mutation.maxReportSize").orElse(DEFAULT_MAX_REPORT_SIZE);
       this.prRetentionDays = config.getInt("chillcode.mutation.retention.prDays").orElse(14);
+      this.toolRetentionDays =
+          config.getInt("chillcode.mutation.toolRetentionDays").orElse(DEFAULT_TOOL_RETENTION_DAYS);
       this.maxStateSize =
           config.getLong("chillcode.mutation.state.maxSize").orElse(DEFAULT_MAX_STATE_SIZE);
       ensureStorageDirectory();
@@ -225,106 +239,323 @@ public class MutationReportStorageService {
     }
   }
 
-  public Path storeReport(NormalizedMutationReport report) throws IOException {
-    ensureStorageDirectory();
-    String projectKey = sanitize(report.getProject());
-    String branch = sanitize(report.getBranch());
-    Path projectDir = storageRoot.resolve(projectKey).resolve(branch);
+  /**
+   * A tool name: one path segment that cannot be {@code .}, {@code ..}, hidden or mistaken for an
+   * option, at most 64 characters. Explicit names (the {@code tool} parameter) must match it;
+   * derived names are normalized into it.
+   */
+  private static final Pattern TOOL = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,63}");
 
-    Files.createDirectories(projectDir);
+  /** The tool name of a report that names no usable tool. */
+  static final String UNKNOWN_TOOL = "unknown";
 
-    // Write to temp file first, then atomic rename
-    Path tempFile = projectDir.resolve(FILE_NAME + ".tmp");
-    Path targetFile = projectDir.resolve(FILE_NAME);
+  /** Per-tool reports of a branch: {@code <root>/<project>/<branch>/tools/<tool>.json.gz}. */
+  static final String TOOLS_DIR = "tools";
 
-    try (GZIPOutputStream gos =
-        new GZIPOutputStream(
-            Files.newOutputStream(
-                tempFile,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.WRITE,
-                StandardOpenOption.TRUNCATE_EXISTING))) {
-      mapper.writeValue(gos, report);
+  private static final String REPORT_SUFFIX = ".json.gz";
+
+  /**
+   * How far a tool's report may lag behind the branch's newest tool report before it is ignored (14
+   * days unless {@code chillcode.mutation.toolRetentionDays}): a tool that stopped uploading stops
+   * counting instead of freezing its old numbers into the aggregate.
+   */
+  static final int DEFAULT_TOOL_RETENTION_DAYS = 14;
+
+  private static final long DAY_MILLIS = 24L * 60 * 60 * 1000;
+
+  /** One tool's stored report of a branch and when the server stored it. */
+  public record ToolReport(String tool, NormalizedMutationReport report, Instant updatedAt) {}
+
+  public static boolean isValidTool(String tool) {
+    return tool != null && TOOL.matcher(tool).matches();
+  }
+
+  /**
+   * The tool name a report is stored under when the upload names none: its tool and the sorted
+   * languages of its files ({@code pitest-java}, {@code stryker-typescript}, {@code stryker-python}
+   * for a mutmut report converted to Stryker JSON), lower case, with characters outside the name
+   * alphabet turned into {@code _}. So two tools of one repository, or one tool over two languages,
+   * get their own report without any client change. Without a usable tool name it is {@code
+   * unknown}; a language list that would make the name too long is left out.
+   */
+  public static String toolKeyOf(NormalizedMutationReport report) {
+    String tool = normalized(report.getTool());
+    if (!isValidTool(tool)) {
+      return UNKNOWN_TOOL;
     }
+    Set<String> languages = new TreeSet<>();
+    for (NormalizedMutationReport.MutationFile file :
+        Objects.requireNonNullElse(
+            report.getFiles(), List.<NormalizedMutationReport.MutationFile>of())) {
+      String language = normalized(file.getLanguage());
+      if (!language.isEmpty() && !UNKNOWN_TOOL.equals(language)) {
+        languages.add(language);
+      }
+    }
+    String key = languages.isEmpty() ? tool : tool + "-" + String.join(".", languages);
+    return isValidTool(key) ? key : tool;
+  }
 
-    Files.move(
-        tempFile,
-        targetFile,
-        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+  private static String normalized(String name) {
+    return name == null ? "" : name.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9._-]", "_");
+  }
+
+  /** Stores {@code report} under its derived tool name, see {@link #toolKeyOf}. */
+  public Path storeReport(NormalizedMutationReport report) throws IOException {
+    return storeReport(report, null);
+  }
+
+  /**
+   * Stores {@code report} as the report of {@code tool} (blank: the derived name) for its project
+   * branch, replacing only that tool's report, atomically. The branch's other tools stay. A legacy
+   * single report (plugin 1.1.0 and older) of the same tool is removed, and so is a report stored
+   * without explicit name under this report's derived name, so a client that starts naming its tool
+   * does not count twice.
+   *
+   * @throws IllegalArgumentException for an explicit tool name outside {@link #isValidTool}
+   */
+  public Path storeReport(NormalizedMutationReport report, String tool) throws IOException {
+    String derived = toolKeyOf(report);
+    String key = resolveTool(tool, derived);
+    ensureStorageDirectory();
+    Path branchDir = branchDir(report.getProject(), report.getBranch());
+    Path toolsDir = branchDir.resolve(TOOLS_DIR);
+    Files.createDirectories(toolsDir);
+
+    // A leading dot is outside TOOL, so a temporary file is never read as a report.
+    Path tempFile = Files.createTempFile(toolsDir, ".upload-", ".tmp");
+    Path targetFile = toolsDir.resolve(key + REPORT_SUFFIX);
+    try {
+      writeCompressed(tempFile, report);
+      Files.move(
+          tempFile,
+          targetFile,
+          StandardCopyOption.ATOMIC_MOVE,
+          StandardCopyOption.REPLACE_EXISTING);
+    } finally {
+      Files.deleteIfExists(tempFile);
+    }
+    if (!key.equals(derived)) {
+      Files.deleteIfExists(toolsDir.resolve(derived + REPORT_SUFFIX));
+    }
+    deleteLegacyOf(branchDir, key);
 
     LOG.info(
-        "Stored mutation report: project={}, branch={}, size={} bytes",
-        projectKey,
-        branch,
+        "Stored mutation report: project={}, branch={}, tool={}, size={} bytes",
+        branchDir.getParent().getFileName(),
+        branchDir.getFileName(),
+        key,
         Files.size(targetFile));
-
     return targetFile;
   }
 
-  public NormalizedMutationReport loadReport(String projectKey, String branch) throws IOException {
-    Path reportFile =
-        storageRoot.resolve(sanitize(projectKey)).resolve(sanitize(branch)).resolve(FILE_NAME);
+  private void writeCompressed(Path file, NormalizedMutationReport report) throws IOException {
+    try (GZIPOutputStream gos =
+        new GZIPOutputStream(Files.newOutputStream(file, StandardOpenOption.TRUNCATE_EXISTING))) {
+      mapper.writeValue(gos, report);
+    }
+  }
 
-    if (!Files.exists(reportFile)) {
+  private static String resolveTool(String tool, String derived) {
+    if (tool == null || tool.isEmpty()) {
+      return derived;
+    }
+    if (!isValidTool(tool)) {
+      throw invalidTool();
+    }
+    return tool;
+  }
+
+  private static IllegalArgumentException invalidTool() {
+    return new IllegalArgumentException(
+        "Invalid tool name: expected " + TOOL.pattern() + " (1-64 characters)");
+  }
+
+  private Path branchDir(String projectKey, String branch) {
+    return storageRoot.resolve(sanitize(projectKey)).resolve(sanitize(branch));
+  }
+
+  /**
+   * The aggregate of the branch's current tool reports (see {@link #loadToolReports}), or {@code
+   * null} when there is none.
+   */
+  public NormalizedMutationReport loadReport(String projectKey, String branch) throws IOException {
+    List<ToolReport> reports = loadToolReports(projectKey, branch);
+    if (reports.isEmpty()) {
       return null;
     }
+    return MutationReportAggregator.aggregate(reports.stream().map(ToolReport::report).toList());
+  }
 
-    try (GZIPInputStream gis = new GZIPInputStream(Files.newInputStream(reportFile))) {
+  /**
+   * The branch's tool reports, sorted by tool name: every per-tool report, plus a legacy single
+   * report as the tool it names until that tool stores its own. A report stored more than the tool
+   * retention window before the branch's newest one is left out (and kept on disk); an unreadable
+   * one is skipped with a warning.
+   */
+  public List<ToolReport> loadToolReports(String projectKey, String branch) throws IOException {
+    Path branchDir = branchDir(projectKey, branch);
+    Map<String, ToolReport> reports = new TreeMap<>();
+    for (Path file : toolFiles(branchDir.resolve(TOOLS_DIR))) {
+      NormalizedMutationReport report = readReport(file);
+      if (report != null) {
+        String name = file.getFileName().toString();
+        String tool = name.substring(0, name.length() - REPORT_SUFFIX.length());
+        reports.put(tool, new ToolReport(tool, report, modified(file)));
+      }
+    }
+    Path legacy = branchDir.resolve(FILE_NAME);
+    if (Files.isRegularFile(legacy, LinkOption.NOFOLLOW_LINKS)) {
+      NormalizedMutationReport report = readReport(legacy);
+      if (report != null) {
+        reports.putIfAbsent(
+            toolKeyOf(report), new ToolReport(toolKeyOf(report), report, modified(legacy)));
+      }
+    }
+    Instant newest =
+        reports.values().stream().map(ToolReport::updatedAt).max(Instant::compareTo).orElse(null);
+    if (newest == null) {
+      return List.of();
+    }
+    Instant oldestKept = newest.minusMillis(toolRetentionDays * DAY_MILLIS);
+    return reports.values().stream().filter(r -> !r.updatedAt().isBefore(oldestKept)).toList();
+  }
+
+  private static Instant modified(Path file) throws IOException {
+    return Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toInstant();
+  }
+
+  /** The stored report, or {@code null} with a warning when it cannot be read. */
+  private NormalizedMutationReport readReport(Path file) {
+    try (GZIPInputStream gis = new GZIPInputStream(Files.newInputStream(file))) {
       return mapper.readValue(gis, NormalizedMutationReport.class);
+    } catch (IOException e) {
+      LOG.warn("Skipping unreadable mutation report {}: {}", file, e.getMessage());
+      return null;
     }
   }
 
+  /** The regular {@code <tool>.json.gz} files of a tools directory; none when it is absent. */
+  private static List<Path> toolFiles(Path toolsDir) throws IOException {
+    if (!Files.isDirectory(toolsDir, LinkOption.NOFOLLOW_LINKS)) {
+      return List.of();
+    }
+    try (Stream<Path> entries = Files.list(toolsDir)) {
+      return entries.filter(MutationReportStorageService::isToolFile).sorted().toList();
+    }
+  }
+
+  private static boolean isToolFile(Path file) {
+    String name = file.getFileName().toString();
+    return name.endsWith(REPORT_SUFFIX)
+        && isValidTool(name.substring(0, name.length() - REPORT_SUFFIX.length()))
+        && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS);
+  }
+
+  /** Removes the legacy single report when it belongs to {@code tool}. */
+  private void deleteLegacyOf(Path branchDir, String tool) throws IOException {
+    Path legacy = branchDir.resolve(FILE_NAME);
+    if (Files.isRegularFile(legacy, LinkOption.NOFOLLOW_LINKS)) {
+      NormalizedMutationReport report = readReport(legacy);
+      if (report != null && tool.equals(toolKeyOf(report))) {
+        Files.delete(legacy);
+      }
+    }
+  }
+
+  /** Deletes every tool report of the branch, the legacy one included. */
   public void deleteReport(String projectKey, String branch) throws IOException {
-    Path projectDir = storageRoot.resolve(sanitize(projectKey)).resolve(sanitize(branch));
-    Path reportFile = projectDir.resolve(FILE_NAME);
-    Files.deleteIfExists(reportFile);
+    Path branchDir = branchDir(projectKey, branch);
+    Files.deleteIfExists(branchDir.resolve(FILE_NAME));
+    for (Path file : toolFiles(branchDir.resolve(TOOLS_DIR))) {
+      Files.deleteIfExists(file);
+    }
+    removeEmptyDirectories(branchDir);
+  }
 
-    // Clean up empty directories
-    try {
-      Files.deleteIfExists(projectDir);
-      Files.deleteIfExists(projectDir.getParent());
-    } catch (IOException ignored) {
-      // Directory not empty, that's fine
+  /** Deletes one tool's report of the branch (and a legacy report of that tool). */
+  public void deleteReport(String projectKey, String branch, String tool) throws IOException {
+    if (!isValidTool(tool)) {
+      throw invalidTool();
+    }
+    Path branchDir = branchDir(projectKey, branch);
+    Files.deleteIfExists(branchDir.resolve(TOOLS_DIR).resolve(tool + REPORT_SUFFIX));
+    deleteLegacyOf(branchDir, tool);
+    removeEmptyDirectories(branchDir);
+  }
+
+  private static void removeEmptyDirectories(Path branchDir) {
+    for (Path dir : List.of(branchDir.resolve(TOOLS_DIR), branchDir, branchDir.getParent())) {
+      try {
+        Files.deleteIfExists(dir);
+      } catch (IOException notEmpty) {
+        return; // a directory that still holds something stays, and so do its parents
+      }
     }
   }
 
+  /**
+   * Deletes every report of a pull request branch ({@code pull-<n>} or {@code PR-<n>}) whose newest
+   * tool report is older than the pull request retention. Roots whose name starts with {@code @}
+   * (mutation state, CI handoff) are never entered.
+   */
   public void cleanupOldPRReports() {
     if (!Files.isDirectory(storageRoot)) {
       return;
     }
-    try {
-      // Reports sit exactly at <root>/<project>/<branch>/current.json.gz. Deeper files, such as a
-      // state file that happens to carry the same name, are never reports.
-      Files.walk(storageRoot, REPORT_DEPTH)
-          .filter(Files::isRegularFile)
-          .filter(path -> FILE_NAME.equals(path.getFileName().toString()))
-          .forEach(this::checkAndDeleteOldPRReport);
+    Map<Path, List<Path>> byBranch = new TreeMap<>();
+    try (Stream<Path> paths = Files.walk(storageRoot, REPORT_DEPTH + 1)) {
+      paths
+          .filter(this::isStoredReport)
+          .forEach(
+              path ->
+                  byBranch.computeIfAbsent(branchDirOf(path), d -> new ArrayList<>()).add(path));
     } catch (IOException e) {
       LOG.error("Failed to cleanup old PR reports", e);
+      return;
     }
+    byBranch.forEach(this::checkAndDeleteOldPRReports);
   }
 
-  private void checkAndDeleteOldPRReport(Path reportFile) {
+  /**
+   * A report file: {@code <project>/<branch>/current.json.gz} (legacy) or {@code
+   * <project>/<branch>/tools/<tool>.json.gz}, outside any {@code @} root.
+   */
+  private boolean isStoredReport(Path path) {
+    Path relative = storageRoot.relativize(path);
+    if (relative.getNameCount() < REPORT_DEPTH || relative.getName(0).toString().startsWith("@")) {
+      return false;
+    }
+    if (relative.getNameCount() == REPORT_DEPTH) {
+      return FILE_NAME.equals(path.getFileName().toString())
+          && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS);
+    }
+    return TOOLS_DIR.equals(relative.getName(2).toString()) && isToolFile(path);
+  }
+
+  private Path branchDirOf(Path report) {
+    Path parent = report.getParent();
+    return storageRoot.relativize(parent).getNameCount() == 2 ? parent : parent.getParent();
+  }
+
+  private void checkAndDeleteOldPRReports(Path branchDir, List<Path> reports) {
+    String branch = branchDir.getFileName().toString();
+    // Only clean up PR branches (format: pull-XXX or PR-XXX)
+    if (!branch.matches("(?i)pull-\\d+|pr-\\d+")) {
+      return;
+    }
     try {
-      Path projectDir = reportFile.getParent();
-      String branch = projectDir.getFileName().toString();
-
-      // Only clean up PR branches (format: pull-XXX or PR-XXX)
-      if (!branch.matches("(?i)pull-\\d+|pr-\\d+")) {
-        return;
+      long newest = Long.MIN_VALUE;
+      for (Path report : reports) {
+        newest = Math.max(newest, Files.getLastModifiedTime(report).toMillis());
       }
-
-      // Check last modified time
-      long lastModified = Files.getLastModifiedTime(reportFile).toMillis();
-      long cutoff = System.currentTimeMillis() - (prRetentionDays * 24L * 60 * 60 * 1000);
-
-      if (lastModified < cutoff) {
-        deleteReport(projectDir.getParent().getFileName().toString(), branch);
-        LOG.info("Deleted old PR mutation report: {}", reportFile);
+      long cutoff = System.currentTimeMillis() - (prRetentionDays * DAY_MILLIS);
+      if (newest < cutoff) {
+        deleteReport(branchDir.getParent().getFileName().toString(), branch);
+        LOG.info("Deleted old PR mutation reports: {}", branchDir);
       }
     } catch (IOException e) {
-      LOG.error("Failed to check/delete old PR report: " + reportFile, e);
+      LOG.error("Failed to check/delete old PR reports: " + branchDir, e);
     }
   }
 
