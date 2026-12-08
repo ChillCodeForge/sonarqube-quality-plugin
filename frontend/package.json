@@ -23,6 +23,7 @@
   "devDependencies": {
     "@chillcode/eslint-config": "2.0.0",
     "@chillcode/prettier-config": "2.0.0",
+    "@chillcode/quality-node": "1.21.0",
     "@testing-library/react": "16.3.3",
     "@types/node": "^26.6.1",
     "@types/react": "^18.2.0",
