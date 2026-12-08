@@ -254,4 +254,27 @@ class MutationToolWebServiceTest {
     assertTrue(json(delete("")).path("tool").isMissingNode());
     assertNull(storage.loadReport("proj", "main"));
   }
+
+  @Test
+  void aNewToolBeyondTheCapIsPayloadTooLargeAndStoresNothing() throws Exception {
+    for (int i = 1; i <= 8; i++) {
+      upload(STRYKER, "t" + i);
+    }
+
+    RecordingResponse response = upload(PIT, "t9");
+
+    assertEquals(413, response.status());
+    assertEquals("text/plain", response.mediaType());
+    assertTrue(response.body().startsWith("Payload Too Large: "), response.body());
+    assertEquals(24, storage.loadReport("proj", "main").getSummary().getTotal());
+  }
+
+  @Test
+  void toolNamesAreAnsweredAndMatchedInLowerCase() throws Exception {
+    assertEquals("frontend", json(upload(STRYKER, "FrontEnd")).path("tool").asText());
+    upload(PIT, null);
+
+    assertEquals("pitest-java", json(delete("PITest-Java")).path("tool").asText());
+    assertEquals(3, storage.loadReport("proj", "main").getSummary().getTotal());
+  }
 }

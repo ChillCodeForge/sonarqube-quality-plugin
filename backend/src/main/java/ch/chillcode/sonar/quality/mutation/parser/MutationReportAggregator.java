@@ -6,8 +6,10 @@ import ch.chillcode.sonar.quality.mutation.model.NormalizedMutationReport.Mutati
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -34,12 +36,15 @@ public final class MutationReportAggregator {
     if (reports.size() == 1) {
       return reports.get(0);
     }
-    List<MutationFile> files = new ArrayList<>();
+    Map<String, List<MutationFile>> filesByPath = new LinkedHashMap<>();
     List<MutationMutant> mutants = new ArrayList<>();
     Set<String> tools = new LinkedHashSet<>();
     Set<String> languages = new LinkedHashSet<>();
     for (NormalizedMutationReport report : reports) {
-      files.addAll(Objects.requireNonNullElse(report.getFiles(), List.of()));
+      for (MutationFile file :
+          Objects.requireNonNullElse(report.getFiles(), List.<MutationFile>of())) {
+        filesByPath.computeIfAbsent(file.getPath(), path -> new ArrayList<>()).add(file);
+      }
       mutants.addAll(Objects.requireNonNullElse(report.getMutants(), List.of()));
       addIfPresent(tools, report.getTool());
       addIfPresent(languages, report.getLanguage());
@@ -60,10 +65,32 @@ public final class MutationReportAggregator {
     aggregate.setBranch(reports.get(0).getBranch());
     aggregate.setCommit(latest.getCommit());
     aggregate.setTimestamp(latest.getTimestamp());
-    aggregate.setFiles(files);
+    aggregate.setFiles(
+        filesByPath.values().stream().map(MutationReportAggregator::merged).toList());
     aggregate.setMutants(mutants);
     aggregate.setSummary(ReportAssembler.summaryOf(mutants));
     return aggregate;
+  }
+
+  /**
+   * One file row per path: a file two tools both report gets their mutants together and metrics
+   * recomputed over them, so the UI never shows (or keys) the same path twice. The input files stay
+   * unchanged.
+   */
+  private static MutationFile merged(List<MutationFile> samePath) {
+    if (samePath.size() == 1) {
+      return samePath.get(0);
+    }
+    List<MutationMutant> fileMutants = new ArrayList<>();
+    for (MutationFile file : samePath) {
+      fileMutants.addAll(Objects.requireNonNullElse(file.getMutants(), List.of()));
+    }
+    MutationFile file = new MutationFile();
+    file.setPath(samePath.get(0).getPath());
+    file.setLanguage(samePath.get(0).getLanguage());
+    file.setMutants(fileMutants);
+    file.setMetrics(ReportAssembler.metricsOf(fileMutants));
+    return file;
   }
 
   private static void addIfPresent(Set<String> values, String value) {

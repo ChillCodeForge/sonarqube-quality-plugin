@@ -78,4 +78,30 @@ class MutationReportAggregatorTest {
     assertEquals(1, aggregate.getFiles().size());
     assertEquals(100.0, aggregate.getSummary().getScore(), 1e-9);
   }
+
+  // Two tools can report the same file: one row per path, its mutants and metrics merged.
+  @Test
+  void mergesTheSameFileReportedByTwoTools() {
+    NormalizedMutationReport first = report("a", "c", null, mutant("KILLED"));
+    NormalizedMutationReport second = report("b", "c", null, mutant("SURVIVED"), other("KILLED"));
+
+    NormalizedMutationReport aggregate = MutationReportAggregator.aggregate(List.of(first, second));
+
+    assertEquals(
+        List.of("f", "g"),
+        aggregate.getFiles().stream().map(NormalizedMutationReport.MutationFile::getPath).toList());
+    NormalizedMutationReport.MutationFile merged = aggregate.getFiles().get(0);
+    assertEquals(2, merged.getMutants().size());
+    assertEquals(2, merged.getMetrics().get("total"));
+    assertEquals(50.0, (double) merged.getMetrics().get("score"), 1e-9);
+    assertEquals("java", merged.getLanguage());
+    assertEquals(1, first.getFiles().get(0).getMutants().size(), "inputs stay unchanged");
+    assertEquals(3, aggregate.getMutants().size());
+  }
+
+  private static MutationMutant other(String status) {
+    MutationMutant mutant = mutant(status);
+    mutant.setFilePath("g");
+    return mutant;
+  }
 }

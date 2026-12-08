@@ -18,6 +18,8 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
@@ -26,6 +28,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.zip.GZIPInputStream;
@@ -44,6 +47,7 @@ public class MutationReportStorageService {
   private long maxReportSize;
   private int prRetentionDays;
   private int toolRetentionDays;
+  private int maxToolsPerBranch;
   private long maxStateSize;
 
   private static final String FILE_NAME = "current.json.gz";
@@ -61,6 +65,7 @@ public class MutationReportStorageService {
     this.maxReportSize = DEFAULT_MAX_REPORT_SIZE;
     this.prRetentionDays = 14;
     this.toolRetentionDays = DEFAULT_TOOL_RETENTION_DAYS;
+    this.maxToolsPerBranch = DEFAULT_MAX_TOOLS_PER_BRANCH;
     this.maxStateSize = DEFAULT_MAX_STATE_SIZE;
   }
 
@@ -89,6 +94,10 @@ public class MutationReportStorageService {
       this.prRetentionDays = config.getInt("chillcode.mutation.retention.prDays").orElse(14);
       this.toolRetentionDays =
           config.getInt("chillcode.mutation.toolRetentionDays").orElse(DEFAULT_TOOL_RETENTION_DAYS);
+      this.maxToolsPerBranch =
+          config
+              .getInt("chillcode.mutation.maxToolsPerBranch")
+              .orElse(DEFAULT_MAX_TOOLS_PER_BRANCH);
       this.maxStateSize =
           config.getLong("chillcode.mutation.state.maxSize").orElse(DEFAULT_MAX_STATE_SIZE);
       ensureStorageDirectory();
@@ -263,6 +272,16 @@ public class MutationReportStorageService {
 
   private static final long DAY_MILLIS = 24L * 60 * 60 * 1000;
 
+  /**
+   * Most tool reports one branch may hold (8 unless {@code chillcode.mutation.maxToolsPerBranch});
+   * the legacy report and stale tool reports occupy a slot too. Every write token can choose a tool
+   * name, so without a cap one branch could collect unbounded reports that every read loads.
+   */
+  static final int DEFAULT_MAX_TOOLS_PER_BRANCH = 8;
+
+  /** One lock per branch directory: the tool count check and the write happen under it. */
+  private final Map<Path, Object> branchLocks = new ConcurrentHashMap<>();
+
   /** One tool's stored report of a branch and when the server stored it. */
   public record ToolReport(String tool, NormalizedMutationReport report, Instant updatedAt) {}
 
@@ -319,9 +338,51 @@ public class MutationReportStorageService {
     String key = resolveTool(tool, derived);
     ensureStorageDirectory();
     Path branchDir = branchDir(report.getProject(), report.getBranch());
+    synchronized (branchLocks.computeIfAbsent(branchDir, dir -> new Object())) {
+      beforeToolLimitCheck(branchDir);
+      checkToolLimit(branchDir, key, derived);
+      return writeToolReport(report, branchDir, key, derived);
+    }
+  }
+
+  /**
+   * Refuses a store that would leave the branch with more than {@code maxToolsPerBranch} reports.
+   * Slots after the store: the existing tool reports (stale ones too) plus {@code key}, minus the
+   * report this store replaces under the derived name, plus a legacy report of another kind.
+   * Replacing a report never needs a new slot.
+   */
+  private void checkToolLimit(Path branchDir, String key, String derived) throws IOException {
+    Set<String> slots = new TreeSet<>();
+    for (Path file : toolFiles(branchDir.resolve(TOOLS_DIR))) {
+      String name = file.getFileName().toString();
+      slots.add(name.substring(0, name.length() - REPORT_SUFFIX.length()));
+    }
+    if (slots.contains(key)) {
+      return;
+    }
+    slots.remove(derived);
+    slots.add(key);
+    Path legacy = branchDir.resolve(FILE_NAME);
+    if (Files.isRegularFile(legacy, LinkOption.NOFOLLOW_LINKS)) {
+      NormalizedMutationReport report = readReport(legacy);
+      String legacyKey = report == null ? null : toolKeyOf(report);
+      if (!key.equals(legacyKey) && !derived.equals(legacyKey)) {
+        slots.add("@legacy"); // outside the tool-name alphabet, so never a tool's slot
+      }
+    }
+    if (slots.size() > maxToolsPerBranch) {
+      throw new ToolLimitException(
+          "the branch already holds the limit of "
+              + maxToolsPerBranch
+              + " tool reports; replace an existing tool or delete one first");
+    }
+  }
+
+  private Path writeToolReport(
+      NormalizedMutationReport report, Path branchDir, String key, String derived)
+      throws IOException {
     Path toolsDir = branchDir.resolve(TOOLS_DIR);
     Files.createDirectories(toolsDir);
-
     // A leading dot is outside TOOL, so a temporary file is never read as a report.
     Path tempFile = Files.createTempFile(toolsDir, ".upload-", ".tmp");
     Path targetFile = toolsDir.resolve(key + REPORT_SUFFIX);
@@ -337,6 +398,7 @@ public class MutationReportStorageService {
     }
     if (!key.equals(derived)) {
       Files.deleteIfExists(toolsDir.resolve(derived + REPORT_SUFFIX));
+      deleteLegacyOf(branchDir, derived);
     }
     deleteLegacyOf(branchDir, key);
 
@@ -356,6 +418,30 @@ public class MutationReportStorageService {
     }
   }
 
+  /** A store under a new tool name beyond the branch's tool limit; nothing was stored. */
+  public static final class ToolLimitException extends IOException {
+    private static final long serialVersionUID = 1L;
+
+    public ToolLimitException(String message) {
+      super(message);
+    }
+  }
+
+  /** Test seam: runs under the branch lock, right before the tool count is checked. */
+  void beforeToolLimitCheck(Path branchDir) {
+    // nothing in production
+  }
+
+  /**
+   * The tool name {@code report} is stored under: {@code tool} in lower case, or the derived name
+   * when {@code tool} is null or empty.
+   *
+   * @throws IllegalArgumentException for a tool name outside {@link #isValidTool}
+   */
+  public static String resolveTool(String tool, NormalizedMutationReport report) {
+    return resolveTool(tool, toolKeyOf(report));
+  }
+
   private static String resolveTool(String tool, String derived) {
     if (tool == null || tool.isEmpty()) {
       return derived;
@@ -363,7 +449,7 @@ public class MutationReportStorageService {
     if (!isValidTool(tool)) {
       throw invalidTool();
     }
-    return tool;
+    return tool.toLowerCase(Locale.ROOT);
   }
 
   private static IllegalArgumentException invalidTool() {
@@ -395,22 +481,34 @@ public class MutationReportStorageService {
    */
   public List<ToolReport> loadToolReports(String projectKey, String branch) throws IOException {
     Path branchDir = branchDir(projectKey, branch);
+    Path legacy = branchDir.resolve(FILE_NAME);
+    // Only the newest maxToolsPerBranch files are ever deserialized.
+    List<Path> candidates = new ArrayList<>(toolFiles(branchDir.resolve(TOOLS_DIR)));
+    if (Files.isRegularFile(legacy, LinkOption.NOFOLLOW_LINKS)) {
+      candidates.add(legacy);
+    }
+    Map<Path, Instant> modified = new HashMap<>();
+    for (Path file : candidates) {
+      modified.put(file, modified(file));
+    }
+    candidates.sort(Comparator.comparing(modified::get, Comparator.reverseOrder()));
     Map<String, ToolReport> reports = new TreeMap<>();
-    for (Path file : toolFiles(branchDir.resolve(TOOLS_DIR))) {
+    ToolReport legacyReport = null;
+    for (Path file : candidates.subList(0, Math.min(candidates.size(), maxToolsPerBranch))) {
       NormalizedMutationReport report = readReport(file);
-      if (report != null) {
+      if (report == null) {
+        continue;
+      }
+      if (file.equals(legacy)) {
+        legacyReport = new ToolReport(toolKeyOf(report), report, modified.get(file));
+      } else {
         String name = file.getFileName().toString();
         String tool = name.substring(0, name.length() - REPORT_SUFFIX.length());
-        reports.put(tool, new ToolReport(tool, report, modified(file)));
+        reports.put(tool, new ToolReport(tool, report, modified.get(file)));
       }
     }
-    Path legacy = branchDir.resolve(FILE_NAME);
-    if (Files.isRegularFile(legacy, LinkOption.NOFOLLOW_LINKS)) {
-      NormalizedMutationReport report = readReport(legacy);
-      if (report != null) {
-        reports.putIfAbsent(
-            toolKeyOf(report), new ToolReport(toolKeyOf(report), report, modified(legacy)));
-      }
+    if (legacyReport != null) {
+      reports.putIfAbsent(legacyReport.tool(), legacyReport);
     }
     Instant newest =
         reports.values().stream().map(ToolReport::updatedAt).max(Instant::compareTo).orElse(null);
@@ -478,9 +576,10 @@ public class MutationReportStorageService {
     if (!isValidTool(tool)) {
       throw invalidTool();
     }
+    String key = tool.toLowerCase(Locale.ROOT);
     Path branchDir = branchDir(projectKey, branch);
-    Files.deleteIfExists(branchDir.resolve(TOOLS_DIR).resolve(tool + REPORT_SUFFIX));
-    deleteLegacyOf(branchDir, tool);
+    Files.deleteIfExists(branchDir.resolve(TOOLS_DIR).resolve(key + REPORT_SUFFIX));
+    deleteLegacyOf(branchDir, key);
     removeEmptyDirectories(branchDir);
   }
 

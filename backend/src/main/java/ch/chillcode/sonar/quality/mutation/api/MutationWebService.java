@@ -24,6 +24,7 @@ import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.zip.GZIPInputStream;
 import org.sonar.api.server.ws.LocalConnector;
 import org.sonar.api.server.ws.Request;
@@ -357,7 +358,7 @@ public class MutationWebService implements WebService {
       // it again.
       report.setProject(projectKey);
       report.setBranch(branch);
-      String storedTool = tool == null ? MutationReportStorageService.toolKeyOf(report) : tool;
+      String storedTool = MutationReportStorageService.resolveTool(tool, report);
       storage.storeReport(report, storedTool);
 
       try (JsonWriter json = response.newJsonWriter()) {
@@ -372,6 +373,8 @@ public class MutationWebService implements WebService {
       }
     } catch (MutationReportRejectedException e) {
       reject(response, projectKey, branch, e.getMessage());
+    } catch (MutationReportStorageService.ToolLimitException e) {
+      writeText(response, 413, "Payload Too Large: " + e.getMessage());
     } catch (IOException e) {
       writeText(response, 400, BAD_REQUEST + e.getMessage());
     }
@@ -528,7 +531,7 @@ public class MutationWebService implements WebService {
           .prop(PROP_STATUS, "deleted")
           .prop(PROP_PROJECT_KEY, projectKey)
           .prop(PROP_BRANCH, branch)
-          .prop(PROP_TOOL, tool)
+          .prop(PROP_TOOL, tool == null ? null : tool.toLowerCase(Locale.ROOT))
           .endObject();
     }
   }
