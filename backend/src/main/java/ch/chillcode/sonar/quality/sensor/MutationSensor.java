@@ -7,14 +7,18 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import org.sonar.api.batch.sensor.Sensor;
 import org.sonar.api.batch.sensor.SensorContext;
 import org.sonar.api.batch.sensor.SensorDescriptor;
 import org.sonar.api.config.Configuration;
+import org.sonar.api.scanner.sensor.ProjectSensor;
 import org.sonar.api.utils.log.Logger;
 import org.sonar.api.utils.log.Loggers;
 
-public class MutationSensor implements Sensor {
+// Every measure this sensor saves is on the project, so it runs once per
+// analysis. A module Sensor runs once per module: in a multi-module scan (an
+// MSBuild solution, a Maven reactor) each run after the first failed with
+// "Can not add the same measure twice".
+public class MutationSensor implements ProjectSensor {
 
   private static final Logger LOG = Loggers.get(MutationSensor.class);
 
