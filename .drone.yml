@@ -270,7 +270,7 @@ clone: { disable: true }
 depends_on: [lint, test]
 steps:
   # main pushes and pull requests: the versioned sonar-v1 bundle (sonar block in
-  # .quality.yaml). A pull request is analysed as a pull request (bundle 0.9.0:
+  # .quality.yaml). A pull request is analysed as a pull request (bundle 0.9.0 and later:
   # sonar.pullrequest.* and the reset of the local target branch), and Drone's own
   # DRONE_COMMIT_SHA (the PR head) stays untouched.
   - name: analysis-sonarqube-prepare
@@ -279,7 +279,7 @@ steps:
       SONAR_TOKEN:
         from_secret: sonar_token
       SONAR_BUNDLE_REPO: https://artifacts.chillcode.de/api/v1/repositories/standards-local/download/chillcode/sonar-v1
-      SONAR_BUNDLE_SUMS_SHA256: df2c6d68b9a8b614518152c4eeae9405a8f55042807d151dcf372470d5e9298d
+      SONAR_BUNDLE_SUMS_SHA256: 288d73949a1ae36efa1de79a6a91a8d966e45006b6162ebccc9c6002759a2c82
     volumes: [{name: shared, path: /shared}]
     commands:
       - |
