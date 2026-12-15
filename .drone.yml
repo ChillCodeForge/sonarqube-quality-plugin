@@ -279,7 +279,7 @@ steps:
       SONAR_TOKEN:
         from_secret: sonar_token
       SONAR_BUNDLE_REPO: https://artifacts.chillcode.de/api/v1/repositories/standards-local/download/chillcode/sonar-v1
-      SONAR_BUNDLE_SUMS_SHA256: 288d73949a1ae36efa1de79a6a91a8d966e45006b6162ebccc9c6002759a2c82
+      SONAR_BUNDLE_SUMS_SHA256: 27703dc584cf4b2661ee8bb46a8c137bb0235107ca939e549e92d3ecd151b03f
     volumes: [{name: shared, path: /shared}]
     commands:
       - |
