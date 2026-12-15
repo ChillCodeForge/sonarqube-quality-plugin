@@ -383,7 +383,7 @@ steps:
         attempt=1
         until git fetch --no-tags --quiet origin "+refs/heads/$${TARGET}:refs/remotes/origin/$${TARGET}"; do
           if [ "$${attempt}" -ge 3 ]; then
-            echo "Could not fetch the target branch $${TARGET}." >&2
+            echo "Could not fetch the target branch." >&2
             exit 1
           fi
           attempt=$$((attempt + 1))
