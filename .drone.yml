@@ -129,8 +129,8 @@ steps:
           --out megalinter-pr-report.md \
           --gate-out .chillcode-quality-reports/megalinter-gate.json \
           --pipeline-context repo=ChillCode/sonarqube-quality-plugin \
-          --pipeline-context build=${DRONE_BUILD_NUMBER} \
-          --pipeline-context commit=${DRONE_COMMIT_SHA}
+          --pipeline-context build=$${DRONE_BUILD_NUMBER} \
+          --pipeline-context commit=$${DRONE_COMMIT_SHA}
     depends_on: [lint-megalinter]
     when:
       status: [success, failure]
@@ -196,7 +196,7 @@ steps:
         fi
         apk add --no-cache curl >/dev/null
         curl -fsS -X DELETE -H "Authorization: Bearer $${CI_CANCEL_TOKEN}" \
-          "https://drone.chillcode.de/api/repos/${DRONE_REPO}/builds/${DRONE_BUILD_NUMBER}" || \
+          "https://drone.chillcode.de/api/repos/$${DRONE_REPO}/builds/$${DRONE_BUILD_NUMBER}" || \
           echo 'self-cancel failed; preserving original lint failure'
     when:
       status: [failure]
