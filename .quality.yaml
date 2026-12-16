@@ -42,7 +42,7 @@ megalinter:
 
 # v1.10.0: sonar-v1 0.11.0 and quality-node 1.23.0 (pinned together).
 standards:
-  ref: standards-v1.10.0
+  ref: standards-v1.11.0
 
 # SonarQube analysis of main and pull requests through the versioned sonar-v1
 # bundle (pull requests since 0.9.0). The keys reproduce the former direct
