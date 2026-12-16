@@ -40,8 +40,9 @@ megalinter:
   version: v10.1.0
   osvScannerVersion: v2.2.3
 
+# v1.10.0: sonar-v1 0.11.0 and quality-node 1.23.0 (pinned together).
 standards:
-  ref: standards-v1.9.0
+  ref: standards-v1.10.0
 
 # SonarQube analysis of main and pull requests through the versioned sonar-v1
 # bundle (pull requests since 0.9.0). The keys reproduce the former direct
@@ -49,7 +50,7 @@ standards:
 # binaries, reports and exclusions); see .drone.yml analysis pipeline.
 sonar:
   projectKey: sonarqube-quality-plugin
-  artifactVersion: '0.10.0'
+  artifactVersion: '0.11.0'
   backend: cli
   projectName: SonarQube Quality Plugin
   sources:
