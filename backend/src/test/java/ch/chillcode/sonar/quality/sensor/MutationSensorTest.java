@@ -1,6 +1,8 @@
 package ch.chillcode.sonar.quality.sensor;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doThrow;
@@ -18,10 +20,12 @@ import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.sonar.api.batch.sensor.Sensor;
 import org.sonar.api.batch.sensor.SensorContext;
 import org.sonar.api.batch.sensor.SensorDescriptor;
 import org.sonar.api.batch.sensor.measure.NewMeasure;
 import org.sonar.api.config.Configuration;
+import org.sonar.api.scanner.sensor.ProjectSensor;
 
 // The sensor runs in the scanner and publishes only a local report file;
 // uploaded reports are the MutationMeasureComputer's.
@@ -120,6 +124,14 @@ class MutationSensorTest {
 
     assertDoesNotThrow(() -> sensor.execute(context));
     verify(measure, times(1)).save(); // only the report branch, no mutation measures
+  }
+
+  // The scanner runs a module Sensor once per module and a ProjectSensor once
+  // per analysis; a second save of the same project measure throws.
+  @Test
+  void runsOncePerAnalysisNotOncePerModule() {
+    assertTrue(ProjectSensor.class.isAssignableFrom(MutationSensor.class));
+    assertFalse(Sensor.class.isAssignableFrom(MutationSensor.class));
   }
 
   @Test
