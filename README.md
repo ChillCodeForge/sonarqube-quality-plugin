@@ -13,12 +13,14 @@ SonarQube plugin for mutation-testing data. It adds mutation metrics, a quality 
 | mutmut 3.x | `mutants/` artifacts from `mutmut run` | Yes. Use the bundled `scripts/mutmut_to_stryker.py` converter or wrapper. |
 | Stryker.NET | Raw `mutation-report.json` (`--reporter json`) | No. Its files are listed relative to the report's `projectRoot`. |
 | Stryker4s | Raw `report.json` | No. The plugin parses it directly. |
-| Mull (C, C++) | The `Elements` reporter's JSON (`--reporters Elements`) | No. The plugin parses it directly. |
-| Infection (PHP) | The JSON log (`logs.json`) | No. Errors and syntax errors count as killed, as in Infection's MSI. |
+| Mull (C, C++) | The `Elements` reporter's JSON (`--reporters Elements`) | No. A mutant that crashed the program (`RuntimeError`) counts as killed, as in the score Mull prints. |
+| Infection (PHP) | The JSON log (`logs.json`) | No. Errors and syntax errors count as killed, as in Infection's MSI. The score differs from the MSI with `timeoutsAsEscaped`, since a timeout counts as detected here, and in only-covered mode, whose log lists no uncovered mutants. |
 | gremlins (Go) | The JSON file of `gremlins unleash --output` | No. Uncovered and timed out mutants are scored, so the score can differ from the test efficacy gremlins prints. |
 | cosmic-ray (Python) | The output of `cosmic-ray dump` | No. A mutant whose tests could not be started is a runtime error, not killed. |
 | mutation-test (shell and any other language) | The JUnit report (`-f junit`) | No. The language comes from each file's extension; a caught mutant shows its line and rule, not its replacement. |
 | Stryker-compatible JSON | JSON with `schemaVersion` and `files` | No. The plugin parses it directly and names the tool from `framework.name`. |
+
+Mull and Infection name each file by its absolute path, and their reports carry no project root to shorten it by, so an upload from CI shows the path of the CI checkout.
 
 Raw mutmut JSON is **not** accepted. The bundled converter maps mutmut's on-disk metadata to the Stryker-compatible shape already handled by the plugin. mutmut does not retain one source location per mutation, so reported locations are accurate at function granularity.
 
@@ -101,7 +103,7 @@ The plugin computes every count and score itself from the report's mutants; it n
 The upload refuses, with HTTP 422 and every reason in the plain-text body, a report that cannot be rebuilt or whose numbers describe the test runner rather than the tests, and keeps the stored report:
 
 - a normalized report lists no mutants;
-- timeouts and Stryker `RuntimeError`s (the test runner crashed) together exceed 10 % of the scored mutants (killed, timed out, survived, no coverage). The reports stored on 2026-11-14 stay at or below 4.1 %; a mass-timeout nightly reached 88.5 %;
+- timeouts and `RuntimeError`s (the test runner crashed; Mull's are kills and do not count here) together exceed 10 % of the scored mutants (killed, timed out, survived, no coverage). The reports stored on 2026-11-14 stay at or below 4.1 %; a mass-timeout nightly reached 88.5 %;
 - a mutant's status is missing or outside the documented list `KILLED`, `SURVIVED`, `NO_COVERAGE`, `TIMEOUT`, `IGNORED`, `COMPILE_ERROR`, `RUNTIME_ERROR`, `ERROR`. The parsers turn a status they do not know, such as Stryker `Pending` or PIT `NOT_STARTED`/`STARTED`, into `UNKNOWN`, which is refused as well; the body names each refused status.
 
 CompileErrors and other ignored outcomes stay allowed. `curl --fail` and `scripts/upload-mutation-report.sh` exit non-zero on it, so the CI step fails visibly.

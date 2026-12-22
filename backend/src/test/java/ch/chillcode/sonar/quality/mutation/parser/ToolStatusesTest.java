@@ -7,6 +7,8 @@ import ch.chillcode.sonar.quality.mutation.model.NormalizedMutationReport;
 import ch.chillcode.sonar.quality.mutation.model.NormalizedMutationReport.MutationMutant;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -47,6 +49,46 @@ class ToolStatusesTest {
 
     assertEquals(tool, report.getTool());
     assertEquals(language, report.getLanguage());
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "Mull | RuntimeError | KILLED | crashed",
+        "Mull | Killed | KILLED | ''",
+        "Mull | Survived | SURVIVED | ''",
+        "StrykerJS | RuntimeError | RUNTIME_ERROR | ''"
+      })
+  void readsACrashAsAKillForMullOnly(
+      String framework, String elementsStatus, String status, String reason) throws IOException {
+    String head = "\"framework\": {\"name\": \"%s\"},".formatted(framework);
+    String report = elements(head, "src/a.cpp", "cpp").replace("Killed", elementsStatus);
+
+    MutationMutant mutant = parse(report).getMutants().get(0);
+
+    assertEquals(status, mutant.getStatus());
+    assertEquals(reason, mutant.getStatusReason());
+  }
+
+  @Test
+  void scoresAndAcceptsAMullReportWithManyCrashes() throws IOException {
+    String mutant = "{\"id\": \"1\", \"mutatorName\": \"M\", \"status\": \"%s\"}";
+    List<String> mutants = new ArrayList<>();
+    mutants.addAll(Collections.nCopies(14, mutant.formatted("Killed")));
+    mutants.addAll(Collections.nCopies(3, mutant.formatted("RuntimeError")));
+    mutants.addAll(Collections.nCopies(3, mutant.formatted("Survived")));
+
+    NormalizedMutationReport report =
+        parse(
+            """
+            {"schemaVersion": "2", "framework": {"name": "Mull"}, "files": {"a.cpp": {
+              "language": "cpp", "mutants": [%s]}}}
+            """
+                .formatted(String.join(",", mutants)));
+
+    assertEquals(85.0, report.getSummary().getScore(), 1e-9);
+    assertEquals(List.of(), MutationReportGuard.problems(report));
   }
 
   @ParameterizedTest
@@ -128,6 +170,24 @@ class ToolStatusesTest {
   }
 
   @Test
+  void readsBothPositionsOfGremlins() throws IOException {
+    MutationMutant mutant =
+        parse(
+                """
+                {"go_module": "example.com/m", "files": [{"file_name": "a.go", "mutations": [
+                  {"line": 10, "column": 8, "end_line": 12, "end_column": 3, "type": "X",
+                   "status": "LIVED"}]}]}
+                """)
+            .getMutants()
+            .get(0);
+
+    assertEquals(10, mutant.getLocation().getStart().getLine());
+    assertEquals(8, mutant.getLocation().getStart().getColumn());
+    assertEquals(12, mutant.getLocation().getEnd().getLine());
+    assertEquals(3, mutant.getLocation().getEnd().getColumn());
+  }
+
+  @Test
   void readsEveryListOfInfection() throws IOException {
     String mutant =
         """
@@ -191,8 +251,22 @@ class ToolStatusesTest {
 
     assertEquals(status, mutant.getStatus());
     assertEquals("pkg/a.py", mutant.getFilePath());
+    assertEquals(2, mutant.getLocation().getStart().getLine());
+    assertEquals(5, mutant.getLocation().getStart().getColumn());
     assertEquals(3, mutant.getLocation().getEnd().getLine());
-    assertEquals(6, mutant.getLocation().getEnd().getColumn());
+    assertEquals(7, mutant.getLocation().getEnd().getColumn());
+  }
+
+  @Test
+  void keepsAMissingCosmicRayColumnMissing() throws IOException {
+    String killed = "{\"worker_outcome\": \"normal\", \"test_outcome\": \"killed\"}";
+    MutationMutant mutant =
+        parse(cosmicRay(killed).replace("[2, 4]", "[2]").replace("[3, 6]", "[3]"))
+            .getMutants()
+            .get(0);
+
+    assertEquals(0, mutant.getLocation().getStart().getColumn());
+    assertEquals(0, mutant.getLocation().getEnd().getColumn());
   }
 
   @Test

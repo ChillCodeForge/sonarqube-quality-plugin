@@ -287,7 +287,7 @@ public class MutationReportParser {
     JsonNode mutantsNode = fileData.path("mutants");
     if (mutantsNode.isArray()) {
       for (JsonNode mutantNode : mutantsNode) {
-        fileMutants.add(parseStrykerMutant(mutantNode, filePath));
+        fileMutants.add(parseStrykerMutant(tool, mutantNode, filePath));
       }
     }
     allMutants.addAll(fileMutants);
@@ -299,15 +299,16 @@ public class MutationReportParser {
   }
 
   private NormalizedMutationReport.MutationMutant parseStrykerMutant(
-      JsonNode mutantNode, String filePath) {
+      ElementsTool tool, JsonNode mutantNode, String filePath) {
     NormalizedMutationReport.MutationMutant mutant = new NormalizedMutationReport.MutationMutant();
     mutant.setId(mutantNode.path("id").asText());
     mutant.setMutatorName(mutantNode.path("mutatorName").asText());
     mutant.setReplacement(mutantNode.path("replacement").asText());
 
-    String status = mutantNode.path("status").asText();
-    mutant.setStatus(mapStrykerStatus(status));
-    mutant.setStatusReason(mutantNode.path("statusReason").asText(""));
+    String status = mapStrykerStatus(mutantNode.path("status").asText());
+    boolean crashed = STATUS_RUNTIME_ERROR.equals(status) && tool.killsByCrash();
+    mutant.setStatus(crashed ? STATUS_KILLED : status);
+    mutant.setStatusReason(mutantNode.path("statusReason").asText(crashed ? "crashed" : ""));
 
     JsonNode location = mutantNode.path("location");
     if (!location.isMissingNode()) {

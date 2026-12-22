@@ -45,13 +45,15 @@ final class CosmicRayParser {
     mutant.setFilePath(mutation.path("module_path").asText("unknown").replace('\\', '/'));
     mutant.setLocation(
         Locations.between(
-            start.path(0).asInt(0),
-            start.path(1).asInt(0),
-            end.path(0).asInt(0),
-            end.path(1).asInt(0)));
+            start.path(0).asInt(0), columnOf(start), end.path(0).asInt(0), columnOf(end)));
     mutant.setCoveredBy(List.of());
     mutant.setStaticMutant(false);
     return mutant;
+  }
+
+  /** cosmic-ray counts columns from 0, the other tools from 1; 0 stays "no column". */
+  private static int columnOf(JsonNode position) {
+    return position.path(1).asInt(-1) + 1;
   }
 
   /** A mutant without a result was never run: unknown, which the upload guard refuses. */

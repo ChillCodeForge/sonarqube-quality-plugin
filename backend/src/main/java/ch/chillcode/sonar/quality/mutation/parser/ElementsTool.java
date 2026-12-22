@@ -49,6 +49,15 @@ enum ElementsTool {
     return false;
   }
 
+  /**
+   * Whether a RuntimeError is a mutant that crashed the tested program, which the tool's own score
+   * counts as killed: Mull writes it for its statuses Crashed and AbnormalExit. Everywhere else it
+   * means the test runner crashed.
+   */
+  boolean killsByCrash() {
+    return this == MULL;
+  }
+
   /** The tool name the report is stored under. */
   String key() {
     return key;
