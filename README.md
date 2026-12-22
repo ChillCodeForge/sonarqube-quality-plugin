@@ -17,6 +17,7 @@ SonarQube plugin for mutation-testing data. It adds mutation metrics, a quality 
 | Infection (PHP) | The JSON log (`logs.json`) | No. Errors and syntax errors count as killed, as in Infection's MSI. |
 | gremlins (Go) | The JSON file of `gremlins unleash --output` | No. Uncovered and timed out mutants are scored, so the score can differ from the test efficacy gremlins prints. |
 | cosmic-ray (Python) | The output of `cosmic-ray dump` | No. A mutant whose tests could not be started is a runtime error, not killed. |
+| mutation-test (shell and any other language) | The JUnit report (`-f junit`) | No. The language comes from each file's extension; a caught mutant shows its line and rule, not its replacement. |
 | Stryker-compatible JSON | JSON with `schemaVersion` and `files` | No. The plugin parses it directly and names the tool from `framework.name`. |
 
 Raw mutmut JSON is **not** accepted. The bundled converter maps mutmut's on-disk metadata to the Stryker-compatible shape already handled by the plugin. mutmut does not retain one source location per mutation, so reported locations are accurate at function granularity.
@@ -151,7 +152,7 @@ printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --sil
 
 ### Other tools
 
-Stryker.NET, Stryker4s, Mull, Infection, gremlins and cosmic-ray upload the same way: write the report, compress it, post it.
+Stryker.NET, Stryker4s, Mull, Infection, gremlins, cosmic-ray and mutation-test upload the same way: write the report, compress it, post it.
 
 ```bash
 dotnet stryker --reporter json --output reports/stryker        # reports/stryker/reports/mutation-report.json
@@ -159,6 +160,7 @@ mull-runner-21 --reporters Elements --report-dir reports --report-name mull ./te
 infection --logger-json=reports/infection.json
 gremlins unleash --output reports/gremlins.json
 cosmic-ray dump session.sqlite > reports/cosmic-ray.jsonl
+mutation_test --rules shell-rules.xml -f junit -o reports mutation-test.xml   # reports/mutation-test.junit.xml
 ```
 
 ### mutmut
@@ -176,7 +178,7 @@ printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --sil
 
 ```bash
 # stryker, stryker-net, stryker4s, pitest, cargo-mutants, mutant, mull,
-# infection, gremlins or cosmic-ray
+# infection, gremlins, cosmic-ray or mutation-test
 ./scripts/normalize-mutation-report.sh stryker reports/mutation/mutation.json /tmp/stryker
 ./scripts/normalize-mutation-report.sh pitest target/pit-reports/mutations.xml /tmp/pitest
 ./scripts/normalize-mutation-report.sh cargo-mutants mutants.out/outcomes.json /tmp/cargo-mutants

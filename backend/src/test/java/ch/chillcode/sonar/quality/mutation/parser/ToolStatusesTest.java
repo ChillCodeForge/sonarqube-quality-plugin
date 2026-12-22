@@ -50,6 +50,27 @@ class ToolStatusesTest {
   }
 
   @ParameterizedTest
+  @CsvSource({"bin/a.sh, shell", "lib/b.dart, dart", "bin/run, unknown"})
+  void namesTheLanguageOfAnElementsReportOfMutationTestByItsFiles(String path, String language)
+      throws IOException {
+    NormalizedMutationReport report =
+        parse(elements("\"framework\": {\"name\": \"mutation-test\"},", path, "any"));
+
+    assertEquals("mutation-test", report.getTool());
+    assertEquals(language, report.getLanguage());
+    assertEquals(language, report.getFiles().get(0).getLanguage());
+  }
+
+  @Test
+  void readsAnElementsReportOfMutationTestWithoutFiles() throws IOException {
+    NormalizedMutationReport report =
+        parse(
+            "{\"schemaVersion\": \"2\", \"framework\": {\"name\": \"mutation-test\"}, \"files\": {}}");
+
+    assertEquals("unknown", report.getLanguage());
+  }
+
+  @ParameterizedTest
   @CsvSource({
     "/w/Clamp, /w/Clamp/Range.cs, Range.cs",
     "/w/Clamp/, /w/Clamp/Range.cs, Range.cs",
@@ -211,6 +232,84 @@ class ToolStatusesTest {
     IOException ex = assertThrows(IOException.class, () -> parse(json));
 
     assertEquals("Unknown mutation report format", ex.getMessage());
+  }
+
+  private static String mutationTest(String cases) {
+    return """
+        <?xml version="1.0"?>
+        <testsuites><testsuite id="0" name="and"><properties>
+          <property name="version" value="mutation-test version: 1.8.1"/>
+          <property name="test_runner" value="mutation_test"/></properties>
+          %s
+        </testsuite></testsuites>
+        """
+        .formatted(cases);
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "'' | KILLED | ''",
+        "<failure type='undetected'>&#10;Line: 7&#10;Mutation:   a -o b&#10;</failure> | SURVIVED | a -o b",
+        "<error type='timeout'>&#10;Mutation: c&#10;</error> | TIMEOUT | c",
+        "<error type='not covered by tests'>&#10;Mutation: d&#10;</error> | NO_COVERAGE | d",
+        "<error type='crash'>no label</error> | UNKNOWN | ''"
+      })
+  void readsEveryOutcomeOfMutationTest(String outcome, String status, String replacement)
+      throws IOException {
+    MutationMutant mutant =
+        parse(
+                mutationTest(
+                    "<testcase name=\"Line7_and_then_0\" classname=\"bin\\a.sh\">%s</testcase>"
+                        .formatted(outcome)))
+            .getMutants()
+            .get(0);
+
+    assertEquals(status, mutant.getStatus());
+    assertEquals(replacement, mutant.getReplacement());
+    assertEquals("and_then", mutant.getMutatorName());
+    assertEquals("bin/a.sh", mutant.getFilePath());
+    assertEquals(7, mutant.getLocation().getStart().getLine());
+  }
+
+  @Test
+  void namesTheLanguageOfEveryFileOfMutationTest() throws IOException {
+    NormalizedMutationReport report =
+        parse(
+            mutationTest(
+                """
+                <testcase name="Line1_and_0" classname="bin/a.bash"/>
+                <testcase name="Line2_and_0" classname="lib/b.dart"/>
+                <testcase name="odd" classname="v1.2/run"/>
+                """));
+
+    assertEquals("shell", report.getLanguage());
+    assertEquals(
+        List.of("bin/a.bash:shell", "lib/b.dart:dart", "v1.2/run:unknown"),
+        report.getFiles().stream().map(f -> f.getPath() + ":" + f.getLanguage()).toList());
+    assertEquals("unknown", report.getMutants().get(2).getMutatorName());
+    assertEquals(0, report.getMutants().get(2).getLocation().getStart().getLine());
+  }
+
+  @Test
+  void readsAMutationTestReportWithoutMutants() throws IOException {
+    NormalizedMutationReport report = parse(mutationTest(""));
+
+    assertEquals("unknown", report.getLanguage());
+    assertEquals(0, report.getSummary().getTotal());
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "<testsuites><testsuite><testcase name='adds'/></testsuite></testsuites>",
+        "<testsuites><property name='test_runner' value='jest'/></testsuites>",
+        "<testsuites><property name='version' value='mutation_test'/></testsuites>",
+        "<testsuite><property name='test_runner' value='mutation_test'/></testsuite>"
+      })
+  void refusesTheJUnitReportOfATestSuite(String xml) {
+    assertThrows(IOException.class, () -> parse(xml));
   }
 
   @Test

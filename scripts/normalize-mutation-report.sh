@@ -18,6 +18,7 @@ set -Eeuo pipefail
 #   infection  path to Infection's JSON log
 #   gremlins  path to the JSON file of gremlins unleash --output
 #   cosmic-ray  path to a file holding the output of cosmic-ray dump
+#   mutation-test  path to mutation-test's JUnit report (-f junit)
 #   mutmut   path to mutmut's mutants/ directory; source-root is required
 #
 # The plugin's upload endpoint accepts every report but mutmut's directly, so
@@ -42,7 +43,7 @@ fi
 PROJECT_KEY="${PROJECT_KEY:-$(basename "$(git rev-parse --show-toplevel)")}"
 
 case "$TOOL" in
-  stryker|pitest|cargo-mutants|mutant|stryker-net|stryker4s|mull|infection|gremlins|cosmic-ray)
+  stryker|pitest|cargo-mutants|mutant|stryker-net|stryker4s|mull|infection|gremlins|cosmic-ray|mutation-test)
     if [[ ! -f "$INPUT_PATH" ]]; then
       echo "Input file not found: $INPUT_PATH" >&2
       exit 1
@@ -63,7 +64,7 @@ case "$TOOL" in
       | gzip -c > "${OUTPUT_FILE}.gz"
     ;;
   *)
-    echo "Unknown tool: $TOOL (supported: stryker, pitest, cargo-mutants, mutant, stryker-net, stryker4s, mull, infection, gremlins, cosmic-ray, mutmut)" >&2
+    echo "Unknown tool: $TOOL (supported: stryker, pitest, cargo-mutants, mutant, stryker-net, stryker4s, mull, infection, gremlins, cosmic-ray, mutation-test, mutmut)" >&2
     exit 2
     ;;
 esac

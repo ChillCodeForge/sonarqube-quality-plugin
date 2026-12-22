@@ -11,3 +11,4 @@ holds the plugin's score to the one the tool printed.
 | `infection.json.gz` | Infection 0.35.16 | 66.67 % MSI |
 | `gremlins.json.gz` | gremlins 0.10.0 | 50 % test efficacy, 80 % mutator coverage |
 | `cosmic-ray.jsonl.gz` | cosmic-ray 8.9.0 | 25 % survival rate |
+| `mutation-test.xml.gz` | mutation-test 1.8.1, with shell rules | 44.44 % not detected |

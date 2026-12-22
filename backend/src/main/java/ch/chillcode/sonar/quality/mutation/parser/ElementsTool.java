@@ -17,7 +17,8 @@ enum ElementsTool {
   STRYKER_NET("stryker-net", "csharp", "Stryker.NET"),
   STRYKER4S("stryker4s", "scala", "Stryker4s"),
   MULL("mull", "cpp", "Mull"),
-  INFECTION(InfectionParser.TOOL, InfectionParser.LANGUAGE, "Infection");
+  INFECTION(InfectionParser.TOOL, InfectionParser.LANGUAGE, "Infection"),
+  MUTATION_TEST(MutationTestParser.TOOL, "", MutationTestParser.TOOL);
 
   private static final String STRYKER_NET_LANGUAGE = "cs";
 
@@ -53,7 +54,7 @@ enum ElementsTool {
     return key;
   }
 
-  /** The one language the tool mutates; empty for Stryker, whose files each have their own. */
+  /** The one language the tool mutates; empty where each file has its own. */
   Optional<String> language() {
     return language.isEmpty() ? Optional.empty() : Optional.of(language);
   }

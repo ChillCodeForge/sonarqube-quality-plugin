@@ -30,7 +30,8 @@ class ToolReportsTest {
     "mull.json, mull, cpp, mull-cpp",
     "infection.json, infection, php, infection-php",
     "gremlins.json, gremlins, go, gremlins-go",
-    "cosmic-ray.jsonl, cosmic-ray, python, cosmic-ray-python"
+    "cosmic-ray.jsonl, cosmic-ray, python, cosmic-ray-python",
+    "mutation-test.xml, mutation-test, shell, mutation-test-shell"
   })
   void namesTheToolAndItsLanguage(String file, String tool, String language, String key)
       throws IOException {
@@ -48,7 +49,8 @@ class ToolReportsTest {
     "stryker-net.json, 10, 5, 3, 1, 0, 1, 55.56",
     "mull.json, 17, 11, 4, 0, 2, 0, 76.47",
     "infection.json, 6, 4, 2, 0, 0, 0, 66.67",
-    "cosmic-ray.jsonl, 16, 12, 4, 0, 0, 0, 75.00"
+    "cosmic-ray.jsonl, 16, 12, 4, 0, 0, 0, 75.00",
+    "mutation-test.xml, 9, 5, 4, 0, 0, 0, 55.56"
   })
   void countsAndScoresAsTheToolDoes(
       String file,
@@ -83,7 +85,13 @@ class ToolReportsTest {
 
   @ParameterizedTest
   @ValueSource(
-      strings = {"stryker-net.json", "infection.json", "gremlins.json", "cosmic-ray.jsonl"})
+      strings = {
+        "stryker-net.json",
+        "infection.json",
+        "gremlins.json",
+        "cosmic-ray.jsonl",
+        "mutation-test.xml"
+      })
   void passesTheUploadGuard(String file) throws IOException {
     assertEquals(List.of(), MutationReportGuard.problems(parse(file)));
   }
@@ -94,7 +102,8 @@ class ToolReportsTest {
     "mull.json, /tmp/sample.cpp",
     "infection.json, /w/src/Clamp.php",
     "gremlins.json, clamp.go",
-    "cosmic-ray.jsonl, pkg/clamp.py"
+    "cosmic-ray.jsonl, pkg/clamp.py",
+    "mutation-test.xml, clamp.sh"
   })
   void placesEverySurvivorInItsFile(String file, String path) throws IOException {
     List<MutationMutant> survivors =

@@ -76,6 +76,7 @@ class NormalizeMutationReportTest(unittest.TestCase):
             "infection",
             "gremlins",
             "cosmic-ray",
+            "mutation-test",
         ):
             with self.subTest(tool=tool), tempfile.TemporaryDirectory() as temporary_directory:
                 report_file = Path(temporary_directory) / "report"

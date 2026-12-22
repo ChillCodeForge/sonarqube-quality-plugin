@@ -13,6 +13,7 @@ import java.nio.file.Files;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -86,15 +87,15 @@ public class MutationReportParser {
 
   /**
    * Parses a report whose format is decided by content, not just the file name: PIT's mutations.xml
-   * is XML, Stryker/mutmut reports are JSON. fileName is only used as a hint when content sniffing
-   * is ambiguous (e.g. an empty body).
+   * and mutation-test's JUnit report are XML, Stryker/mutmut reports are JSON. fileName is only
+   * used as a hint when content sniffing is ambiguous (e.g. an empty body).
    */
   public NormalizedMutationReport parse(byte[] content, String fileName) throws IOException {
     String text = new String(content, StandardCharsets.UTF_8).stripLeading();
     boolean looksLikeXml = text.startsWith("<") || (fileName != null && fileName.endsWith(".xml"));
     try {
       if (looksLikeXml) {
-        return parsePitestXml(text);
+        return parseXml(text);
       }
       NormalizedMutationReport report = parseJson(text);
       LOG.info(
@@ -235,7 +236,7 @@ public class MutationReportParser {
     NormalizedMutationReport report = new NormalizedMutationReport();
     report.setSchemaVersion(root.path("schemaVersion").asInt(1));
     report.setTool(tool.key());
-    report.setLanguage(tool.language().orElseGet(() -> detectLanguage(root)));
+    report.setLanguage(tool.language().orElseGet(() -> detectLanguage(tool, root)));
     report.setProject(root.path("projectName").asText(UNKNOWN));
     report.setBranch(root.path("branch").asText("main"));
     report.setCommit(root.path("commit").asText(""));
@@ -280,7 +281,7 @@ public class MutationReportParser {
       List<NormalizedMutationReport.MutationMutant> allMutants) {
     NormalizedMutationReport.MutationFile mFile = new NormalizedMutationReport.MutationFile();
     mFile.setPath(filePath);
-    mFile.setLanguage(tool.language().orElseGet(() -> detectLanguageFromPath(filePath)));
+    mFile.setLanguage(tool.language().orElseGet(() -> detectLanguageFromPath(tool, filePath)));
 
     List<NormalizedMutationReport.MutationMutant> fileMutants = new ArrayList<>();
     JsonNode mutantsNode = fileData.path("mutants");
@@ -348,7 +349,11 @@ public class MutationReportParser {
     };
   }
 
-  private String detectLanguage(JsonNode root) {
+  private String detectLanguage(ElementsTool tool, JsonNode root) {
+    if (tool == ElementsTool.MUTATION_TEST) {
+      Iterator<String> paths = root.path("files").fieldNames();
+      return paths.hasNext() ? MutationTestParser.languageOf(paths.next()) : UNKNOWN;
+    }
     String projectName = root.path("projectName").asText("");
     if (projectName.toLowerCase().contains(LANGUAGE_PYTHON)
         || projectName.toLowerCase().contains("py")) {
@@ -357,7 +362,8 @@ public class MutationReportParser {
     return LANGUAGE_TYPESCRIPT; // Default for Stryker
   }
 
-  private String detectLanguageFromPath(String path) {
+  private String detectLanguageFromPath(ElementsTool tool, String path) {
+    if (tool == ElementsTool.MUTATION_TEST) return MutationTestParser.languageOf(path);
     if (path.endsWith(".py")) return LANGUAGE_PYTHON;
     if (path.endsWith(".ts") || path.endsWith(".tsx")) return LANGUAGE_TYPESCRIPT;
     if (path.endsWith(".js") || path.endsWith(".jsx")) return LANGUAGE_JAVASCRIPT;
@@ -365,9 +371,15 @@ public class MutationReportParser {
     return UNKNOWN;
   }
 
-  private NormalizedMutationReport parsePitestXml(String xml) throws IOException {
-    Document doc = parseXmlDocument(xml);
-    Element root = doc.getDocumentElement();
+  private NormalizedMutationReport parseXml(String xml) throws IOException {
+    Element root = parseXmlDocument(xml).getDocumentElement();
+    if (MutationTestParser.accepts(root)) {
+      return MutationTestParser.parse(root);
+    }
+    return parsePitest(root);
+  }
+
+  private NormalizedMutationReport parsePitest(Element root) throws IOException {
     if (!"mutations".equals(root.getTagName())) {
       throw new IOException(
           UNKNOWN_FORMAT + " (expected <mutations> root, got <" + root.getTagName() + ">)");
