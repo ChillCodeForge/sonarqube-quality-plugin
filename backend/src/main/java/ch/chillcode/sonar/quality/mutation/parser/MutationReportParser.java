@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.zip.GZIPInputStream;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -47,6 +48,7 @@ public class MutationReportParser {
       Set.of("NON_VIABLE", "MEMORY_ERROR", "RUN_ERROR", "EQUIVALENT");
 
   private static final String UNKNOWN = "unknown";
+  private static final String UNKNOWN_FORMAT = "Unknown mutation report format";
   private static final String LANGUAGE_PYTHON = "python";
   private static final String LANGUAGE_TYPESCRIPT = "typescript";
   private static final String LANGUAGE_JAVASCRIPT = "javascript";
@@ -94,8 +96,7 @@ public class MutationReportParser {
       if (looksLikeXml) {
         return parsePitestXml(text);
       }
-      JsonNode root = mapper.readTree(text);
-      NormalizedMutationReport report = detectAndParse(root);
+      NormalizedMutationReport report = parseJson(text);
       LOG.info(
           "Parsed mutation report: tool={}, project={}, score={}",
           report.getTool(),
@@ -112,8 +113,7 @@ public class MutationReportParser {
 
   public NormalizedMutationReport parse(String jsonContent) throws IOException {
     try {
-      JsonNode root = mapper.readTree(jsonContent);
-      return detectAndParse(root);
+      return parseJson(jsonContent.stripLeading());
     } catch (MutationReportRejectedException e) {
       throw e;
     } catch (Exception e) {
@@ -130,6 +130,21 @@ public class MutationReportParser {
       LOG.error("Failed to parse mutation report from stream", e);
       throw new IOException("Failed to parse mutation report from stream", e);
     }
+  }
+
+  /** A list is cosmic-ray's: its dump is one JSON pair per line, not one document. */
+  private NormalizedMutationReport parseJson(String text) throws IOException {
+    if (!text.startsWith("[")) {
+      return detectAndParse(mapper.readTree(text));
+    }
+    List<JsonNode> lines = new ArrayList<>();
+    for (String line : text.lines().filter(Predicate.not(String::isBlank)).toList()) {
+      lines.add(mapper.readTree(line));
+    }
+    if (CosmicRayParser.accepts(lines)) {
+      return CosmicRayParser.parse(lines);
+    }
+    throw new IOException(UNKNOWN_FORMAT);
   }
 
   private NormalizedMutationReport detectAndParse(JsonNode root) throws IOException {
@@ -149,6 +164,12 @@ public class MutationReportParser {
     if (RubyMutantParser.accepts(root)) {
       return RubyMutantParser.parse(root);
     }
+    if (InfectionParser.accepts(root)) {
+      return InfectionParser.parse(root);
+    }
+    if (GremlinsParser.accepts(root)) {
+      return GremlinsParser.parse(root);
+    }
     // Mutmut's native on-disk format is intentionally not parsed: it does not
     // retain one source location per mutation, so the bundled
     // scripts/mutmut_to_stryker.py converter maps it to the Stryker shape
@@ -158,7 +179,7 @@ public class MutationReportParser {
       throw new UnsupportedOperationException(
           "Raw mutmut reports are not supported; convert them with scripts/mutmut_to_stryker.py");
     }
-    throw new IOException("Unknown mutation report format");
+    throw new IOException(UNKNOWN_FORMAT);
   }
 
   /**
@@ -210,10 +231,11 @@ public class MutationReportParser {
   }
 
   private NormalizedMutationReport parseStryker(JsonNode root) throws IOException {
+    ElementsTool tool = ElementsTool.of(root);
     NormalizedMutationReport report = new NormalizedMutationReport();
     report.setSchemaVersion(root.path("schemaVersion").asInt(1));
-    report.setTool("stryker");
-    report.setLanguage(detectLanguage(root));
+    report.setTool(tool.key());
+    report.setLanguage(tool.language().orElseGet(() -> detectLanguage(root)));
     report.setProject(root.path("projectName").asText(UNKNOWN));
     report.setBranch(root.path("branch").asText("main"));
     report.setCommit(root.path("commit").asText(""));
@@ -227,7 +249,13 @@ public class MutationReportParser {
       filesNode
           .fields()
           .forEachRemaining(
-              entry -> files.add(parseStrykerFile(entry.getKey(), entry.getValue(), allMutants)));
+              entry ->
+                  files.add(
+                      parseStrykerFile(
+                          tool,
+                          relativeTo(root.path("projectRoot").asText(""), entry.getKey()),
+                          entry.getValue(),
+                          allMutants)));
     }
 
     report.setSummary(ReportAssembler.summaryOf(allMutants));
@@ -237,13 +265,22 @@ public class MutationReportParser {
     return report;
   }
 
+  /** Stryker.NET keys its files by absolute path, below the project root the report names. */
+  private static String relativeTo(String projectRoot, String filePath) {
+    String root = projectRoot.replace('\\', '/');
+    String path = filePath.replace('\\', '/');
+    String prefix = root.endsWith("/") ? root : root + "/";
+    return !root.isEmpty() && path.startsWith(prefix) ? path.substring(prefix.length()) : filePath;
+  }
+
   private NormalizedMutationReport.MutationFile parseStrykerFile(
+      ElementsTool tool,
       String filePath,
       JsonNode fileData,
       List<NormalizedMutationReport.MutationMutant> allMutants) {
     NormalizedMutationReport.MutationFile mFile = new NormalizedMutationReport.MutationFile();
     mFile.setPath(filePath);
-    mFile.setLanguage(detectLanguageFromPath(filePath));
+    mFile.setLanguage(tool.language().orElseGet(() -> detectLanguageFromPath(filePath)));
 
     List<NormalizedMutationReport.MutationMutant> fileMutants = new ArrayList<>();
     JsonNode mutantsNode = fileData.path("mutants");
@@ -333,9 +370,7 @@ public class MutationReportParser {
     Element root = doc.getDocumentElement();
     if (!"mutations".equals(root.getTagName())) {
       throw new IOException(
-          "Unknown mutation report format (expected <mutations> root, got <"
-              + root.getTagName()
-              + ">)");
+          UNKNOWN_FORMAT + " (expected <mutations> root, got <" + root.getTagName() + ">)");
     }
 
     List<NormalizedMutationReport.MutationMutant> mutants = new ArrayList<>();

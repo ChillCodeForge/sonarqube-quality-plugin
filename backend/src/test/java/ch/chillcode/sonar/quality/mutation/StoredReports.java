@@ -23,8 +23,17 @@ public final class StoredReports {
     return read(project + ".normalized.json.gz");
   }
 
+  /** The uncompressed report {@code fileName} a tool wrote (see tool-reports/README.md). */
+  public static byte[] ofTool(String fileName) throws IOException {
+    return readFrom("tool-reports/", fileName + ".gz");
+  }
+
   private static byte[] read(String fileName) throws IOException {
-    String name = "/ch/chillcode/sonar/quality/mutation/stored-reports/" + fileName;
+    return readFrom("stored-reports/", fileName);
+  }
+
+  private static byte[] readFrom(String folder, String fileName) throws IOException {
+    String name = "/ch/chillcode/sonar/quality/mutation/" + folder + fileName;
     try (InputStream in = StoredReports.class.getResourceAsStream(name);
         GZIPInputStream gz = new GZIPInputStream(in)) {
       return gz.readAllBytes();

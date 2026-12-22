@@ -11,7 +11,13 @@ SonarQube plugin for mutation-testing data. It adds mutation metrics, a quality 
 | cargo-mutants | Raw `mutants.out/outcomes.json` | No. The plugin parses it directly; unviable mutants are left out of the score. |
 | mutant (Ruby) 0.16+ | A session file from `.mutant/results/` | No. The plugin parses it directly; only `evil` mutations count, and locations are accurate at method granularity. |
 | mutmut 3.x | `mutants/` artifacts from `mutmut run` | Yes. Use the bundled `scripts/mutmut_to_stryker.py` converter or wrapper. |
-| Stryker-compatible JSON | JSON with `schemaVersion` and `files` | No. The plugin parses it directly. |
+| Stryker.NET | Raw `mutation-report.json` (`--reporter json`) | No. Its files are listed relative to the report's `projectRoot`. |
+| Stryker4s | Raw `report.json` | No. The plugin parses it directly. |
+| Mull (C, C++) | The `Elements` reporter's JSON (`--reporters Elements`) | No. The plugin parses it directly. |
+| Infection (PHP) | The JSON log (`logs.json`) | No. Errors and syntax errors count as killed, as in Infection's MSI. |
+| gremlins (Go) | The JSON file of `gremlins unleash --output` | No. Uncovered and timed out mutants are scored, so the score can differ from the test efficacy gremlins prints. |
+| cosmic-ray (Python) | The output of `cosmic-ray dump` | No. A mutant whose tests could not be started is a runtime error, not killed. |
+| Stryker-compatible JSON | JSON with `schemaVersion` and `files` | No. The plugin parses it directly and names the tool from `framework.name`. |
 
 Raw mutmut JSON is **not** accepted. The bundled converter maps mutmut's on-disk metadata to the Stryker-compatible shape already handled by the plugin. mutmut does not retain one source location per mutation, so reported locations are accurate at function granularity.
 
@@ -143,6 +149,18 @@ printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --sil
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
 ```
 
+### Other tools
+
+Stryker.NET, Stryker4s, Mull, Infection, gremlins and cosmic-ray upload the same way: write the report, compress it, post it.
+
+```bash
+dotnet stryker --reporter json --output reports/stryker        # reports/stryker/reports/mutation-report.json
+mull-runner-21 --reporters Elements --report-dir reports --report-name mull ./tests   # reports/mull.json
+infection --logger-json=reports/infection.json
+gremlins unleash --output reports/gremlins.json
+cosmic-ray dump session.sqlite > reports/cosmic-ray.jsonl
+```
+
 ### mutmut
 
 ```bash
@@ -154,13 +172,15 @@ printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --sil
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
 ```
 
-`scripts/normalize-mutation-report.sh` is a convenience wrapper. For Stryker, PITest, cargo-mutants and mutant it only gzip-compresses the native report; for mutmut it invokes the bundled Python converter. Its final optional argument is the source root used to map mutmut artifact paths back to real Python files.
+`scripts/normalize-mutation-report.sh` is a convenience wrapper. For every tool but mutmut it only gzip-compresses the native report; for mutmut it invokes the bundled Python converter. Its final optional argument is the source root used to map mutmut artifact paths back to real Python files.
 
 ```bash
-# Stryker, PITest, cargo-mutants or mutant
+# stryker, stryker-net, stryker4s, pitest, cargo-mutants, mutant, mull,
+# infection, gremlins or cosmic-ray
 ./scripts/normalize-mutation-report.sh stryker reports/mutation/mutation.json /tmp/stryker
 ./scripts/normalize-mutation-report.sh pitest target/pit-reports/mutations.xml /tmp/pitest
 ./scripts/normalize-mutation-report.sh cargo-mutants mutants.out/outcomes.json /tmp/cargo-mutants
+./scripts/normalize-mutation-report.sh mull reports/mull.json /tmp/mull
 ./scripts/normalize-mutation-report.sh mutant "$(ls -t .mutant/results/*.json | head -n 1)" /tmp/mutant
 
 # mutmut: argument 7 is the source root
@@ -182,7 +202,7 @@ The helper sends the commit as a `commit` query parameter, which the server igno
 
 A branch keeps one report per mutation tool, so a repository whose CI uploads twice per run (for example PIT for the backend and Stryker for the frontend) shows both, not only the last upload.
 
-- Each upload is stored under a tool name: the optional `tool` parameter (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, otherwise 400 and nothing stored; stored and matched in lower case, so `Stryker` and `stryker` are one tool) or, without it, a name derived from the report: its tool plus the sorted languages of its files, lower case, for example `pitest-java`, `stryker-typescript` or `stryker-python` (a mutmut report converted to Stryker JSON). Characters outside the name alphabet become `_`; a report without a usable tool name is `unknown`. The upload's JSON answer names the tool it was stored under (`tool`). An upload replaces only that tool's report; when it names its tool explicitly it also replaces a report stored without a name under its derived name, and a legacy report of that derived kind, so a client that starts sending `tool` does not count twice.
+- Each upload is stored under a tool name: the optional `tool` parameter (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, otherwise 400 and nothing stored; stored and matched in lower case, so `Stryker` and `stryker` are one tool) or, without it, a name derived from the report: its tool plus the sorted languages of its files, lower case, for example `pitest-java`, `stryker-typescript`, `stryker-net-csharp`, `mull-cpp` or `stryker-python` (a mutmut report converted to Stryker JSON). Characters outside the name alphabet become `_`; a report without a usable tool name is `unknown`. The upload's JSON answer names the tool it was stored under (`tool`). An upload replaces only that tool's report; when it names its tool explicitly it also replaces a report stored without a name under its derived name, and a legacy report of that derived kind, so a client that starts sending `tool` does not count twice.
 - At most `chillcode.mutation.maxToolsPerBranch` (default 8) tool reports per branch: a store under a new name that would exceed it answers 413 (`Payload Too Large`) and stores nothing. Stale reports and a legacy report of another kind occupy a slot; replacing an existing tool (or the report the upload supersedes) never needs one. The check runs under a per-branch lock. Reads deserialize at most the newest `maxToolsPerBranch` reports.
 - Files: `<storage>/<project>/<branch>/tools/<tool>.json.gz`, written to a temporary file and moved into place atomically.
 - `download`, `summary`, `status`, `badge` and the Sonar measures read the aggregate of the branch's tools: files and mutants side by side (a file reported by two tools becomes one row with both tools' mutants), counts summed and the score recomputed over all mutants with the same formula as a single tool's. A single tool reads exactly as before. `summary` adds a per-tool breakdown `tools` (tool name, report tool, language, `updatedAt`, score and counts per tool); with several tools its `tool` and `language` list the distinct values, comma-separated.
@@ -253,7 +273,7 @@ Limits (each answered 413, nothing partial is kept): one file at most `chillcode
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /api/chillcode_mutation/upload?projectKey={key}&branch={branch}[&tool={tool}]` | Store a gzip-compressed Stryker JSON, PITest XML, cargo-mutants outcomes, mutant session, or normalized report as the report of one tool (see "Reports per tool"). `report` is required multipart data. Requires `Authorization: Bearer $MUTATION_UPLOAD_TOKEN`. |
+| `POST /api/chillcode_mutation/upload?projectKey={key}&branch={branch}[&tool={tool}]` | Store a gzip-compressed report of any tool under "Supported report inputs", or a normalized report, as the report of one tool (see "Reports per tool"). `report` is required multipart data. Requires `Authorization: Bearer $MUTATION_UPLOAD_TOKEN`. |
 | `GET /api/chillcode_mutation/download?projectKey={key}&branch={branch}` | Return the normalized report aggregated over the branch's tools. |
 | `GET /api/chillcode_mutation/summary?projectKey={key}&branch={branch}` | Return mutation score and aggregate counts, plus the per-tool breakdown `tools`. |
 | `GET /api/chillcode_mutation/status?projectKey={key}&branch={branch}` | Return whether a report exists and its basic score data. |
