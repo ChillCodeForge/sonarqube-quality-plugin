@@ -51,6 +51,7 @@ public class MutationReportParser {
 
   private static final String UNKNOWN = "unknown";
   private static final String UNKNOWN_FORMAT = "Unknown mutation report format";
+  private static final String FIELD_FILES = "files";
   private static final String LANGUAGE_PYTHON = "python";
   private static final String LANGUAGE_TYPESCRIPT = "typescript";
   private static final String LANGUAGE_JAVASCRIPT = "javascript";
@@ -158,7 +159,7 @@ public class MutationReportParser {
       return rebuildNormalized(mapper.treeToValue(root, NormalizedMutationReport.class));
     }
     // Stryker format detection
-    if (root.has("schemaVersion") && root.has("files")) {
+    if (root.has("schemaVersion") && root.has(FIELD_FILES)) {
       return parseStryker(root);
     }
     if (CargoMutantsParser.accepts(root)) {
@@ -247,7 +248,7 @@ public class MutationReportParser {
     List<NormalizedMutationReport.MutationFile> files = new ArrayList<>();
     List<NormalizedMutationReport.MutationMutant> allMutants = new ArrayList<>();
 
-    JsonNode filesNode = root.path("files");
+    JsonNode filesNode = root.path(FIELD_FILES);
     if (filesNode.isObject()) {
       filesNode
           .fields()
@@ -354,7 +355,7 @@ public class MutationReportParser {
 
   private String detectLanguage(ElementsTool tool, JsonNode root) {
     if (tool == ElementsTool.MUTATION_TEST) {
-      Iterator<String> paths = root.path("files").fieldNames();
+      Iterator<String> paths = root.path(FIELD_FILES).fieldNames();
       return paths.hasNext() ? MutationTestParser.languageOf(paths.next()) : UNKNOWN;
     }
     String projectName = root.path("projectName").asText("");
