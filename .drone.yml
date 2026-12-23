@@ -248,6 +248,7 @@ steps:
         set -eu
         cd /shared/src
         python3 scripts/tests/test_normalize_mutation_report.py
+        python3 scripts/tests/test_deploy.py
         python3 -m py_compile scripts/mutmut_to_stryker.py
         bash -n scripts/normalize-mutation-report.sh scripts/upload-mutation-report.sh
         sh -n .ci/deploy.sh .ci/deploy-remote.sh
@@ -436,8 +437,8 @@ steps:
     environment:
       DEPLOY_KEY_B64:
         from_secret: sonarqube_plugin_deploy_key
-      MUTATION_UPLOAD_TOKEN:
-        from_secret: mutation_upload_token
+      SWARM_KEY_B64:
+        from_secret: sonarqube_swarm_deploy_key
     volumes: [{name: shared, path: /shared}]
     commands:
       - cd /shared/src && sh .ci/deploy.sh

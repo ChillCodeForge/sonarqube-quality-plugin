@@ -61,7 +61,14 @@ The upload token is read once at startup from exactly `/run/secrets/chillcode_mu
 
 ### Deployment from Drone
 
-The pipeline step `release-deploy-plugin` runs `.ci/deploy.sh`, which uploads the JAR to `infra-swarm` and runs `.ci/deploy-remote.sh` there. The key in the Drone secret `sonarqube_plugin_deploy_key` logs in as the SSH user `omarchy`, not as `ansible`. That account has passwordless sudo for the Docker Swarm commands and for the protected plugin directory, whose files stay owned by `ansible:ansible`. The remote script saves the previous JAR as `*.previous` during the rollout, forces a SonarQube service update, waits for `status: UP` and checks the installed JAR's SHA-256 against the build artifact. If any of that fails it restores the previous JAR (or removes the new one on a first install) and rolls out again; after success it deletes the backup. The mutation upload token is created once as the Swarm secret `sonarqube_mutation_upload_token`.
+The pipeline step `release-deploy-plugin` runs `.ci/deploy.sh`. It works on two hosts, both as the SSH user `omarchy`:
+
+- `infra-swarm` (`192.168.178.30`) runs SonarQube and holds its plugin directory, whose files stay owned by `ansible:ansible`. `.ci/deploy-remote.sh` does the file steps there. Drone secret: `sonarqube_plugin_deploy_key`.
+- `core-swarm` (`192.168.178.32`) is the Swarm manager and takes the service commands. Drone secret: `sonarqube_swarm_deploy_key`. The step sends four fixed commands for `sonarqube_sonarqube-app` (`docker service ps`, two `inspect`s and `update --force`), so the key can be limited to them; change that list with the script.
+
+The script saves the previous JAR as `*.previous`, installs the new one, forces a service update, waits for `status: UP` and checks the installed JAR's SHA-256 against the build artifact. If any of that fails, it puts the previous JAR back and restarts SonarQube again; after success it deletes the backup. If the pipeline container itself is killed in between, nothing restores the JAR: the backup is then still next to it.
+
+The service must already mount the upload token at `/run/secrets/chillcode_mutation_upload_token`, and the plugin must be installed once by hand. The step checks the token first and stops before changing anything if it is missing.
 
 ### Configuration
 
