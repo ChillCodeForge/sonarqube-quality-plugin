@@ -282,14 +282,6 @@ class ToolStatusesTest {
         MutationReportGuard.problems(report));
   }
 
-  @ParameterizedTest
-  @ValueSource(strings = {"[]", "[1, 2]", "[{\"job_id\": \"1\"}]"})
-  void refusesAListThatIsNoCosmicRayDump(String json) {
-    IOException ex = assertThrows(IOException.class, () -> parse(json));
-
-    assertEquals("Unknown mutation report format", ex.getMessage());
-  }
-
   @Test
   void refusesABlankReport() {
     assertThrows(IOException.class, () -> parse("["));
@@ -298,11 +290,14 @@ class ToolStatusesTest {
   @ParameterizedTest
   @ValueSource(
       strings = {
+        "[]",
+        "[1, 2]",
+        "[{\"job_id\": \"1\"}]",
         "{\"stats\": {}, \"escaped\": []}",
         "{\"stats\": {\"msi\": 1}}",
         "{\"go_module\": \"m\"}"
       })
-  void needsEveryKeyThatMarksAToolsReport(String json) {
+  void refusesAReportNoParserKnows(String json) {
     IOException ex = assertThrows(IOException.class, () -> parse(json));
 
     assertEquals("Unknown mutation report format", ex.getMessage());

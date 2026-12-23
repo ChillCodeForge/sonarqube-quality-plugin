@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -138,10 +139,11 @@ public class MutationReportParser {
     if (!text.startsWith("[")) {
       return detectAndParse(mapper.readTree(text));
     }
-    List<JsonNode> lines = new ArrayList<>();
-    for (String line : text.lines().filter(Predicate.not(String::isBlank)).toList()) {
-      lines.add(mapper.readTree(line));
-    }
+    String joined =
+        text.lines()
+            .filter(Predicate.not(String::isBlank))
+            .collect(Collectors.joining(",", "[", "]"));
+    List<JsonNode> lines = mapper.readerForListOf(JsonNode.class).readValue(joined);
     if (CosmicRayParser.accepts(lines)) {
       return CosmicRayParser.parse(lines);
     }

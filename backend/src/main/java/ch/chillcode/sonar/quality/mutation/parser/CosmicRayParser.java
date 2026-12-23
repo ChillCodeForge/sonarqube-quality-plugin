@@ -3,7 +3,6 @@ package ch.chillcode.sonar.quality.mutation.parser;
 import ch.chillcode.sonar.quality.mutation.model.NormalizedMutationReport;
 import ch.chillcode.sonar.quality.mutation.model.NormalizedMutationReport.MutationMutant;
 import com.fasterxml.jackson.databind.JsonNode;
-import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -25,10 +24,8 @@ final class CosmicRayParser {
   }
 
   static NormalizedMutationReport parse(List<JsonNode> lines) {
-    List<MutationMutant> mutants = new ArrayList<>();
-    for (JsonNode line : lines) {
-      mutants.add(toMutant(line.path(0), line.path(1)));
-    }
+    List<MutationMutant> mutants =
+        lines.stream().map(line -> toMutant(line.path(0), line.path(1))).toList();
     return ReportAssembler.assemble("cosmic-ray", "python", mutants);
   }
 
