@@ -11,7 +11,7 @@
     },
     "tool": {
       "type": "string",
-      "enum": ["pitest", "stryker", "mutmut", "cosmic-ray", "cargo-mutants", "stryker4s", "stryker-net", "infection", "gremlins"],
+      "enum": ["pitest", "stryker", "mutmut", "cosmic-ray", "cargo-mutants", "stryker4s", "stryker-net", "infection", "gremlins", "mull", "mutant", "mutation-test"],
       "description": "Mutation testing tool used"
     },
     "language": {

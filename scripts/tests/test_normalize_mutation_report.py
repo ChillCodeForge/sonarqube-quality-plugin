@@ -64,6 +64,35 @@ class NormalizeMutationReportTest(unittest.TestCase):
         self.assertEqual("KILLED", mutant["status"])
         self.assertEqual(1, mutant["location"]["start"]["line"])
 
+    def test_a_report_the_plugin_parses_directly_is_only_gzipped(self) -> None:
+        for tool in (
+            "stryker",
+            "pitest",
+            "cargo-mutants",
+            "mutant",
+            "stryker-net",
+            "stryker4s",
+            "mull",
+            "infection",
+            "gremlins",
+            "cosmic-ray",
+            "mutation-test",
+        ):
+            with self.subTest(tool=tool), tempfile.TemporaryDirectory() as temporary_directory:
+                report_file = Path(temporary_directory) / "report"
+                report_file.write_text("the report of " + tool, encoding="utf-8")
+                output_file = Path(temporary_directory) / "prepared"
+
+                subprocess.run(
+                    ["bash", str(NORMALIZER), tool, str(report_file), str(output_file), "project", "main", "deadbeef"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+                with gzip.open(f"{output_file}.gz", "rt", encoding="utf-8") as prepared:
+                    self.assertEqual("the report of " + tool, prepared.read())
+
     def test_upload_helper_sends_the_supplied_bearer_token(self) -> None:
         upload_helper = REPOSITORY / "scripts" / "upload-mutation-report.sh"
         with tempfile.TemporaryDirectory() as temporary_directory:

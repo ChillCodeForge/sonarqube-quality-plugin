@@ -12,8 +12,8 @@ import java.util.List;
  *
  * <p>Each outcome carries a {@code scenario}, either the string {@code "Baseline"} (the unmutated
  * build, skipped) or {@code {"Mutant": {...}}} with the file, span, genre and replacement, and a
- * {@code summary} saying how it ended. An unviable mutant failed to build, so it is counted as
- * ignored, as PIT's non-viable mutants are.
+ * {@code summary} saying how it ended. An unviable mutant failed to build, so it is a compile
+ * error, which the upload guard accepts and the score leaves out.
  */
 final class CargoMutantsParser {
 
@@ -55,7 +55,7 @@ final class CargoMutantsParser {
       case "CaughtMutant" -> "KILLED";
       case "MissedMutant" -> "SURVIVED";
       case "Timeout" -> "TIMEOUT";
-      case "Unviable" -> "NON_VIABLE";
+      case "Unviable" -> "COMPILE_ERROR";
       default -> "UNKNOWN";
     };
   }
