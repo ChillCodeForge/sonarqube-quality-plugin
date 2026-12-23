@@ -1,3 +1,4 @@
+# infra-swarm: SonarQube and its plugin directory
 192.168.178.30 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPvldxU7LXfnK+SERap8718orm5/EoHsI2fJc805vYnq
-# 192.168.178.32:22 SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4
+# core-swarm: Swarm manager
 192.168.178.32 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF+xldvS0MRtDuj6+2ZNsm30QOg5nK0RLlT6/86x9WLQ

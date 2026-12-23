@@ -36,14 +36,19 @@ plugin_files() {
 
 # The key for the manager may be limited to exactly the commands sent here:
 # keep them constant, and update that list on core-swarm when one changes.
+# The limit covers an update that never converges.
 on_swarm() {
-  ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+  timeout 600 ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
     -i ~/.ssh/swarm_host "${swarm_host}" "sudo -n docker service $1 ${service}"
 }
 
 running_tasks() {
   tasks=$(on_swarm "ps --filter desired-state=running --format '{{.ID}}|{{.CurrentState}}'") || return 1
   printf '%s\n' "${tasks}" | awk -F'|' '$2 ~ /^Running/ {print $1}'
+}
+
+update_state() {
+  on_swarm "inspect --format '{{if .UpdateStatus}}{{.UpdateStatus.State}}{{end}}'"
 }
 
 # A task that ran before the update must be gone and a new one must run.
@@ -61,7 +66,7 @@ restart_sonarqube() {
   on_swarm "update --force" >/dev/null || return 1
   deadline=$(($(date +%s) + 300))
   while :; do
-    state=$(on_swarm "inspect --format '{{if .UpdateStatus}}{{.UpdateStatus.State}}{{end}}'") || state=unknown
+    state=$(update_state) || state=unknown
     case "${state}" in
       rollback_*) return 1 ;;
       completed)
@@ -81,7 +86,6 @@ leave() {
   code=$?
   trap - EXIT HUP INT TERM
   if [ "${replacing}" = true ]; then
-    [ "${code}" -ne 0 ] || code=1
     echo "Deploy failed, restoring the previous plugin" >&2
     if plugin_files restore && restart_sonarqube; then
       echo "Previous plugin restored" >&2
@@ -92,10 +96,12 @@ leave() {
   exit "${code}"
 }
 
-# Everything that can be checked before SonarQube is touched.
-test -n "$(running_tasks)"
-if ! on_swarm "inspect --format '{{range .Spec.TaskTemplate.ContainerSpec.Secrets}}{{println .File.Name}}{{end}}'" \
-  | grep -Fxq "${upload_token_file}"; then
+# Before SonarQube is touched: the manager must accept the reading commands, and
+# the service must mount the upload token. A stopped SonarQube is no obstacle.
+running_tasks >/dev/null
+update_state >/dev/null
+mounted=$(on_swarm "inspect --format '{{range .Spec.TaskTemplate.ContainerSpec.Secrets}}{{println .File.Name}}{{end}}'")
+if ! printf '%s\n' "${mounted}" | grep -Fxq "${upload_token_file}"; then
   echo "${service} does not mount /run/secrets/${upload_token_file}; see README, Deployment from Drone" >&2
   exit 1
 fi
