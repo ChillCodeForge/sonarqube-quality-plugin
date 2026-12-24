@@ -53,8 +53,7 @@ class MutationStateWebServiceTest {
   }
 
   private static WebService.Action action(MutationReportStorageService storage, String key) {
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "upload-token");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     WebService.Context context = new WebService.Context();
     service.define(context);
     return context.controller("api/chillcode_mutation").action(key);

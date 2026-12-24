@@ -16,7 +16,6 @@ import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
@@ -33,8 +32,6 @@ import org.sonar.api.server.ws.WebService;
 import org.sonar.api.utils.text.JsonWriter;
 
 public class MutationWebService implements WebService {
-
-  static final Path UPLOAD_TOKEN_FILE = Path.of("/run/secrets/chillcode_mutation_upload_token");
 
   // API parameter names and the response property keys this service emits,
   // constants keep the web-service description and the JSON responses in sync.
@@ -65,17 +62,10 @@ public class MutationWebService implements WebService {
 
   private final MutationReportParser parser;
   private final MutationReportStorageService storage;
-  private final String uploadToken;
 
   public MutationWebService(MutationReportParser parser, MutationReportStorageService storage) {
-    this(parser, storage, readUploadToken(UPLOAD_TOKEN_FILE));
-  }
-
-  MutationWebService(
-      MutationReportParser parser, MutationReportStorageService storage, String uploadToken) {
     this.parser = parser;
     this.storage = storage;
-    this.uploadToken = uploadToken;
   }
 
   @Override
@@ -240,42 +230,6 @@ public class MutationWebService implements WebService {
     return MutationWebService.class.getResource("example-" + name);
   }
 
-  boolean authorizeMutationWrite(Request request, Response response) throws IOException {
-    String provided = request.header("Authorization").orElse("");
-    if (uploadToken != null && !uploadToken.isBlank()) {
-      String expected = "Bearer " + uploadToken;
-      if (MessageDigest.isEqual(
-          expected.getBytes(StandardCharsets.UTF_8), provided.getBytes(StandardCharsets.UTF_8))) {
-        return true;
-      }
-    }
-    if (!provided.isBlank() && isValidSonarToken(request.localConnector(), provided)) {
-      return true;
-    }
-    if (uploadToken == null || uploadToken.isBlank()) {
-      writeText(response, 503, "Mutation upload is not configured");
-      return false;
-    }
-    writeText(response, 403, "Forbidden");
-    return false;
-  }
-
-  static boolean isValidSonarToken(LocalConnector connector, String authHeader) {
-    if (connector == null || authHeader == null || authHeader.isBlank()) {
-      return false;
-    }
-    try {
-      LocalConnector.LocalResponse response = connector.call(new ValidateTokenRequest(authHeader));
-      if (response.getStatus() == 200) {
-        String body = new String(response.getBytes(), StandardCharsets.UTF_8);
-        return body.contains("\"isLoggedIn\":true");
-      }
-    } catch (RuntimeException e) {
-      return false;
-    }
-    return false;
-  }
-
   /**
    * Whether the caller may browse {@code projectKey}, answered by SonarQube's own permission model
    * through the local connector. A report names every surviving mutant with its file and line, so
@@ -310,15 +264,6 @@ public class MutationWebService implements WebService {
     return branch == null || branch.isEmpty() ? "main" : branch;
   }
 
-  static String readUploadToken(Path tokenFile) {
-    try {
-      String token = Files.readString(tokenFile, StandardCharsets.UTF_8).trim();
-      return token.isEmpty() ? null : token;
-    } catch (IOException e) {
-      return null;
-    }
-  }
-
   static byte[] readLimited(InputStream input, long maxBytes) throws IOException {
     try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
       byte[] buffer = new byte[8192];
@@ -336,10 +281,11 @@ public class MutationWebService implements WebService {
   }
 
   private void handleUpload(Request request, Response response) throws Exception {
-    if (!authorizeMutationWrite(request, response)) {
+    // Before any other parameter, the body or a file is touched.
+    String projectKey = authorizedScanProject(request, response);
+    if (projectKey == null) {
       return;
     }
-    String projectKey = request.mandatoryParam(PARAM_PROJECT_KEY);
     String branch = branchOf(request);
     String tool = toolOf(request);
     if (tool != null && !MutationReportStorageService.isValidTool(tool)) {
@@ -510,10 +456,10 @@ public class MutationWebService implements WebService {
   }
 
   private void handleDelete(Request request, Response response) throws Exception {
-    if (!authorizeMutationWrite(request, response)) {
+    String projectKey = authorizedScanProject(request, response);
+    if (projectKey == null) {
       return;
     }
-    String projectKey = request.mandatoryParam(PARAM_PROJECT_KEY);
     String branch = branchOf(request);
     String tool = toolOf(request);
 
@@ -538,7 +484,9 @@ public class MutationWebService implements WebService {
 
   /**
    * The caller's project, after checking it may execute analysis there; {@code null} when the
-   * answer (401/403) has been written.
+   * answer (401/403) has been written. Every write ({@code upload}, {@code delete} and the state
+   * actions) goes through it, so a token is only ever good for the projects SonarQube lets it
+   * analyse.
    */
   private static String authorizedScanProject(Request request, Response response)
       throws IOException {

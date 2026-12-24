@@ -57,8 +57,6 @@ Replacing a SonarQube plugin JAR requires a SonarQube restart or stack redeploym
 
 The runtime storage default is `/opt/sonarqube/mutation-reports`. Reports are stored under the `projectKey` and `branch` submitted with the upload request; those request parameters override report metadata.
 
-The upload token is read once at startup from exactly `/run/secrets/chillcode_mutation_upload_token`. Outside Docker Swarm, write the token to that path, readable by the SonarQube user, before starting SonarQube; `/run` is usually cleared on reboot, so recreate it at boot (for example with a `systemd-tmpfiles` rule). Without it, upload and delete answer 503.
-
 ### Deployment from Drone
 
 The pipeline step `release-deploy-plugin` runs `.ci/deploy.sh`. It works on two hosts, both as the SSH user `omarchy`:
@@ -90,12 +88,10 @@ Set these in `conf/sonar.properties`:
 
 ## CI upload
 
-The upload API expects a gzip-compressed report in a multipart form field named `report` and a `MUTATION_UPLOAD_TOKEN` bearer credential. Production reads that token from the Docker Swarm secret mounted at `/run/secrets/chillcode_mutation_upload_token`; inject the same value into CI as the `MUTATION_UPLOAD_TOKEN` secret. It is distinct from an optional `SONAR_TOKEN`, which is used only when the helper also runs SonarScanner. Never pass either token on a command line or commit it: the examples below hand the header to curl on stdin (`-H @-`), because any local user can read a command line from the process list.
-
-The Swarm secret is immutable. Rotate it by creating a new secret name, updating the SonarQube service with `--secret-rm` and `--secret-add` targeting `chillcode_mutation_upload_token`, verifying the rollout and authenticated upload, then deleting the old secret. Update the Drone `mutation_upload_token` secret before that controlled rotation; the normal deploy deliberately refuses an empty value and never overwrites an existing Swarm secret.
+The upload API expects a gzip-compressed report in a multipart form field named `report` and a SonarQube token as bearer credential: the CI job's `SONAR_TOKEN`, the token its analysis already uses. `upload` and `delete` require SonarQube's "Execute Analysis" permission on the named project, checked as for the mutation state (see "Authorization" there) before the plugin reads anything of the request body: an anonymous caller gets 401, a caller without the permission on that project, or for a project SonarQube does not know, 403, and nothing is stored or deleted. There is no dedicated upload token any more; the former `MUTATION_UPLOAD_TOKEN` is refused like any other value SonarQube does not accept. Never pass the token on a command line or commit it: the examples below hand the header to curl on stdin (`-H @-`), because any local user can read a command line from the process list.
 
 ```bash
-printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --silent --show-error -X POST \
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
   -H @- \
   -F "report=@report.json.gz;type=application/gzip" \
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
@@ -121,7 +117,7 @@ When the scanner runs in the same job that produced the report, `sonar.chillcode
 
 ```bash
 gzip -c reports/mutation/mutation.json > /tmp/stryker-mutation.json.gz
-printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --silent --show-error -X POST \
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
   -H @- \
   -F "report=@/tmp/stryker-mutation.json.gz;type=application/gzip" \
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
@@ -131,7 +127,7 @@ printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --sil
 
 ```bash
 gzip -c target/pit-reports/mutations.xml > /tmp/pitest-mutations.xml.gz
-printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --silent --show-error -X POST \
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
   -H @- \
   -F "report=@/tmp/pitest-mutations.xml.gz;type=application/gzip" \
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
@@ -141,7 +137,7 @@ printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --sil
 
 ```bash
 gzip -c mutants.out/outcomes.json > /tmp/cargo-mutants-outcomes.json.gz
-printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --silent --show-error -X POST \
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
   -H @- \
   -F "report=@/tmp/cargo-mutants-outcomes.json.gz;type=application/gzip" \
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
@@ -153,7 +149,7 @@ mutant writes one session file per run; upload the newest.
 
 ```bash
 gzip -c "$(ls -t .mutant/results/*.json | head -n 1)" > /tmp/mutant-session.json.gz
-printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --silent --show-error -X POST \
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
   -H @- \
   -F "report=@/tmp/mutant-session.json.gz;type=application/gzip" \
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
@@ -177,7 +173,7 @@ mutation_test --rules shell-rules.xml -f junit -o reports mutation-test.xml   # 
 ```bash
 python3 scripts/mutmut_to_stryker.py mutants . "$PROJECT_KEY" > /tmp/mutmut-stryker.json
 gzip -c /tmp/mutmut-stryker.json > /tmp/mutmut-stryker.json.gz
-printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --silent --show-error -X POST \
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
   -H @- \
   -F "report=@/tmp/mutmut-stryker.json.gz;type=application/gzip" \
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
@@ -202,7 +198,7 @@ printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --sil
 Each command writes `<output-file>.gz`. `scripts/upload-mutation-report.sh` accepts that artifact:
 
 ```bash
-MUTATION_UPLOAD_TOKEN="$MUTATION_UPLOAD_TOKEN" ./scripts/upload-mutation-report.sh \
+SONAR_TOKEN="$SONAR_TOKEN" ./scripts/upload-mutation-report.sh \
   "$PROJECT_KEY" "${DRONE_BRANCH:-main}" "$(git rev-parse HEAD)" \
   /tmp/mutmut.gz "$SONAR_HOST_URL"
 ```
@@ -231,7 +227,7 @@ Incremental mutation runs keep a tool-native state file between runs, for exampl
 - `state_download` streams the stored bytes as `application/octet-stream` with their SHA-256 in the `X-Content-SHA256` header, or answers 404.
 - The upload streams to a temporary file. Above `chillcode.mutation.state.maxSize` (default 64 MiB) it answers 413 and leaves no partial file.
 
-**Authorization:** both actions require SonarQube's "Execute Analysis" permission on that project (project permission or global). The plugin asks SonarQube itself through the local web-service connector, with the same call the scanner makes before pushing an analysis (`batch/project?key=`, only 200 allows), so the CI job's existing analysis token (`sonar_token`) is enough and no further token exists. A project analysis token passes only for its own project. On this instance the group `sonar-users` holds the global scan permission, so any logged-in user token currently passes for every project. An anonymous caller gets 401, a caller without the permission on that project 403; any error during the check also answers 403. The mutation upload token is not accepted here: it is global for every project.
+**Authorization:** both actions require SonarQube's "Execute Analysis" permission on that project (project permission or global). The plugin asks SonarQube itself through the local web-service connector, with the same call the scanner makes before pushing an analysis (`batch/project?key=`, only 200 allows), so the CI job's existing analysis token (`sonar_token`) is enough and no further token exists. A project analysis token passes only for its own project. On this instance the group `sonar-users` holds the global scan permission, so any logged-in user token currently passes for every project. An anonymous caller gets 401, a caller without the permission on that project 403; any error during the check also answers 403.
 
 Accepted risk: a pull-request build of the same project holds the same analysis token and could overwrite a branch's state, which only skews the next incremental run's score. Mutation pipelines must therefore receive no secrets that pull-request builds do not already have, so a tampered state file (for example PIT's Java-serialized history) cannot reach additional secrets.
 
@@ -284,11 +280,11 @@ Limits (each answered 413, nothing partial is kept): one file at most `chillcode
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /api/chillcode_mutation/upload?projectKey={key}&branch={branch}[&tool={tool}]` | Store a gzip-compressed report of any tool under "Supported report inputs", or a normalized report, as the report of one tool (see "Reports per tool"). `report` is required multipart data. Requires `Authorization: Bearer $MUTATION_UPLOAD_TOKEN`. |
+| `POST /api/chillcode_mutation/upload?projectKey={key}&branch={branch}[&tool={tool}]` | Store a gzip-compressed report of any tool under "Supported report inputs", or a normalized report, as the report of one tool (see "Reports per tool"). `report` is required multipart data. Requires "Execute Analysis" on the project. |
 | `GET /api/chillcode_mutation/download?projectKey={key}&branch={branch}` | Return the normalized report aggregated over the branch's tools. |
 | `GET /api/chillcode_mutation/summary?projectKey={key}&branch={branch}` | Return mutation score and aggregate counts, plus the per-tool breakdown `tools`. |
 | `GET /api/chillcode_mutation/status?projectKey={key}&branch={branch}` | Return whether a report exists and its basic score data. |
-| `POST /api/chillcode_mutation/delete?projectKey={key}&branch={branch}[&tool={tool}]` | Delete the stored reports of a project/branch, or only one tool's. Requires `Authorization: Bearer $MUTATION_UPLOAD_TOKEN`. |
+| `POST /api/chillcode_mutation/delete?projectKey={key}&branch={branch}[&tool={tool}]` | Delete the stored reports of a project/branch, or only one tool's. Requires "Execute Analysis" on the project. |
 | `GET /api/chillcode_mutation/badge?projectKey={key}&branch={branch}` | Return a mutation-score SVG badge. |
 | `POST /api/chillcode_mutation/state_upload?projectKey={key}&branch={branch}&name={name}` | Store a raw mutation-tool state file (multipart part `state`) byte for byte, replacing only the same project, branch and name. Requires "Execute Analysis" on the project. |
 | `GET /api/chillcode_mutation/state_download?projectKey={key}&branch={branch}&name={name}` | Return the stored state file as `application/octet-stream` with header `X-Content-SHA256`; 404 when absent. Requires "Execute Analysis" on the project. |
@@ -296,7 +292,7 @@ Limits (each answered 413, nothing partial is kept): one file at most `chillcode
 | `GET /api/chillcode_ci/handoff_download?projectKey={key}&commit={sha}&name={name}` | Return the file as `application/octet-stream` with header `X-Content-SHA256`; 404 when absent or expired. Requires Execute Analysis on the project. |
 | `GET /api/chillcode_ci/handoff_list?projectKey={key}&commit={sha}` | List the live files (`name`, `size`, `sha256`, `uploadedAt`, `expiresAt`). Requires Execute Analysis on the project. |
 
-`branch` defaults to `main` when omitted. `download`, `summary` and `status` answer 404 unless the caller may browse the project in SonarQube; `badge` stays public so a README can embed it. `state_upload` and `state_download` answer 401 to an anonymous caller and 403 without "Execute Analysis" on the project.
+`branch` defaults to `main` when omitted. `download`, `summary` and `status` answer 404 unless the caller may browse the project in SonarQube; `badge` stays public so a README can embed it. `upload`, `delete`, `state_upload` and `state_download` answer 401 to an anonymous caller and 403 without "Execute Analysis" on the project.
 
 ## Quality gate
 

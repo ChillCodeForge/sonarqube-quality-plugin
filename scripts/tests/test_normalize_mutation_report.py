@@ -93,7 +93,7 @@ class NormalizeMutationReportTest(unittest.TestCase):
                 with gzip.open(f"{output_file}.gz", "rt", encoding="utf-8") as prepared:
                     self.assertEqual("the report of " + tool, prepared.read())
 
-    def test_upload_helper_sends_the_supplied_bearer_token(self) -> None:
+    def test_upload_helper_sends_the_sonar_token_as_bearer(self) -> None:
         upload_helper = REPOSITORY / "scripts" / "upload-mutation-report.sh"
         with tempfile.TemporaryDirectory() as temporary_directory:
             temporary_root = Path(temporary_directory)
@@ -117,8 +117,10 @@ class NormalizeMutationReportTest(unittest.TestCase):
                 "PATH": f"{temporary_root}:{os.environ['PATH']}",
                 "CAPTURED_CURL_ARGUMENTS": str(arguments_file),
                 "CAPTURED_CURL_STDIN": str(stdin_file),
-                "MUTATION_UPLOAD_TOKEN": "test-mutation-upload-token",
+                "SONAR_TOKEN": "test-mutation-upload-token",
+                "CI": "",
             }
+            environment.pop("MUTATION_UPLOAD_TOKEN", None)
             subprocess.run(
                 [
                     "bash",
@@ -144,6 +146,36 @@ class NormalizeMutationReportTest(unittest.TestCase):
         self.assertIn("@-", arguments)
         self.assertFalse(any("test-mutation-upload-token" in argument for argument in arguments))
         self.assertIn("report=@%s;type=application/gzip" % report_file, arguments)
+
+
+    def test_upload_helper_refuses_the_former_upload_token(self) -> None:
+        """The plugin accepts only SonarQube tokens, so the removed dedicated token is no input."""
+        upload_helper = REPOSITORY / "scripts" / "upload-mutation-report.sh"
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_root = Path(temporary_directory)
+            report_file = temporary_root / "report.json.gz"
+            with gzip.open(report_file, "wt", encoding="utf-8") as output:
+                output.write("{}")
+            fake_curl = temporary_root / "curl"
+            fake_curl.write_text("#!/usr/bin/env sh\nexit 99\n", encoding="utf-8")
+            fake_curl.chmod(0o755)
+            environment = {
+                key: value for key, value in os.environ.items() if key != "SONAR_TOKEN"
+            } | {
+                "PATH": f"{temporary_root}:{os.environ['PATH']}",
+                "MUTATION_UPLOAD_TOKEN": "former-upload-token",
+            }
+
+            result = subprocess.run(
+                ["bash", str(upload_helper), "example-project", "main", "deadbeef", str(report_file)],
+                capture_output=True,
+                text=True,
+                env=environment,
+                check=False,
+            )
+
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("SONAR_TOKEN is not provided", result.stdout)
 
 
 if __name__ == "__main__":

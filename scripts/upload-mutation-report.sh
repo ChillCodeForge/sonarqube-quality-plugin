@@ -2,14 +2,14 @@
 set -Eeuo pipefail
 
 # Upload mutation testing report to SonarQube ChillCode Quality Plugin
-# Usage: MUTATION_UPLOAD_TOKEN=... upload-mutation-report.sh <project-key> <branch> <commit> <normalized-report.json.gz> [sonar-url]
+# Usage: SONAR_TOKEN=... upload-mutation-report.sh <project-key> <branch> <commit> <normalized-report.json.gz> [sonar-url]
+# SONAR_TOKEN needs SonarQube's Execute Analysis permission on the project, as an analysis does.
 
 PROJECT_KEY="${1:-}"
 BRANCH="${2:-main}"
 COMMIT="${3:-$(git rev-parse HEAD)}"
 REPORT_FILE="${4:-}"
 SONAR_URL="${5:-https://sonar.chillcode.de}"
-MUTATION_UPLOAD_TOKEN="${MUTATION_UPLOAD_TOKEN:-}"
 SONAR_TOKEN="${SONAR_TOKEN:-}"
 
 if [ -z "$PROJECT_KEY" ] || [ -z "$REPORT_FILE" ]; then
@@ -22,8 +22,8 @@ if [ ! -f "$REPORT_FILE" ]; then
   exit 1
 fi
 
-if [ -z "$MUTATION_UPLOAD_TOKEN" ]; then
-  echo "MUTATION_UPLOAD_TOKEN is not provided"
+if [ -z "$SONAR_TOKEN" ]; then
+  echo "SONAR_TOKEN is not provided"
   exit 1
 fi
 
@@ -41,7 +41,7 @@ echo "  Report: $REPORT_FILE"
 #
 # The header arrives on stdin (`-H @-`) rather than as an argument, because
 # every argument is readable by any local user in the process list.
-UPLOAD_RESPONSE=$(printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl -s -w "\n%{http_code}" \
+UPLOAD_RESPONSE=$(printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl -s -w "\n%{http_code}" \
   -X POST \
   -H @- \
   -F "report=@${REPORT_FILE};type=application/gzip" \
