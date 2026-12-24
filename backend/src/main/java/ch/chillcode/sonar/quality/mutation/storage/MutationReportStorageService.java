@@ -9,8 +9,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -117,10 +119,31 @@ public class MutationReportStorageService {
   /**
    * The directory below the storage root that holds every raw state file, as {@code
    * <root>/@mutation-state/<project>/<branch>/<name>} with both segments encoded by {@link
-   * PathSegments#escape}. {@code @} is outside {@link #sanitize}'s output, so no report directory
-   * can be named like it, and report cleanup never reaches a state file.
+   * PathSegments#escape}. {@code @} is outside the alphabet of the legacy report directories and
+   * {@link PathSegments#escape} encodes it, so no project directory can be named like it, and
+   * report cleanup never reaches a state file.
    */
   static final String STATE_ROOT = "@mutation-state";
+
+  /**
+   * The directory below the storage root that holds every report, as {@code
+   * <root>/@mutation-reports/<project>/<branch>/tools/<tool>.json.gz} with project key and branch
+   * encoded by {@link PathSegments#escape}, so two different keys never share a directory. The name
+   * starts with {@code @}, like {@link #STATE_ROOT}, so it can never be a legacy project directory.
+   */
+  static final String REPORT_ROOT = "@mutation-reports";
+
+  /**
+   * A project key or branch whose legacy directory (plugin 1.2.0 and older stored reports under
+   * {@code <root>/<sanitized project>/<sanitized branch>}) provably belongs to it. The legacy
+   * sanitizer replaced every character outside {@code [a-zA-Z0-9._-]} by {@code _}, one for one. A
+   * value made only of {@code [a-zA-Z0-9.-]} kept every character, and its directory name holds no
+   * {@code _}; any other value that sanitized to the same name would have had, at each position, a
+   * character that was kept, so it is the same value. Values containing {@code _} or any replaced
+   * character share their legacy directory with other values ({@code a:b} and {@code a_b}), so
+   * their legacy data is never read, moved or deleted.
+   */
+  private static final Pattern LEGACY_OWNED = Pattern.compile("[a-zA-Z0-9.-]+");
 
   /** What a stored raw state file is: its identity, byte size, SHA-256 (hex) and write time. */
   public record StoredState(
@@ -196,8 +219,8 @@ public class MutationReportStorageService {
     }
     return storageRoot
         .resolve(STATE_ROOT)
-        .resolve(stateSegment(projectKey, "project key"))
-        .resolve(stateSegment(branch, "branch"))
+        .resolve(segment(projectKey, "project key"))
+        .resolve(segment(branch, "branch"))
         .resolve(name);
   }
 
@@ -205,7 +228,7 @@ public class MutationReportStorageService {
    * One injectively encoded directory name; empty, dot-only and over-long values are refused with
    * an {@link IllegalArgumentException}, which the web service answers with 400.
    */
-  private static String stateSegment(String value, String what) {
+  private static String segment(String value, String what) {
     if (value == null || value.isEmpty() || value.chars().allMatch(c -> c == '.')) {
       throw new IllegalArgumentException("Invalid " + what);
     }
@@ -338,7 +361,7 @@ public class MutationReportStorageService {
     String key = resolveTool(tool, derived);
     ensureStorageDirectory();
     Path branchDir = branchDir(report.getProject(), report.getBranch());
-    synchronized (branchLocks.computeIfAbsent(branchDir, dir -> new Object())) {
+    synchronized (lockOf(branchDir)) {
       beforeToolLimitCheck(branchDir);
       checkToolLimit(branchDir, key, derived);
       return writeToolReport(report, branchDir, key, derived);
@@ -457,8 +480,70 @@ public class MutationReportStorageService {
         "Invalid tool name: expected " + TOOL.pattern() + " (1-64 characters)");
   }
 
-  private Path branchDir(String projectKey, String branch) {
-    return storageRoot.resolve(sanitize(projectKey)).resolve(sanitize(branch));
+  /**
+   * Whether the legacy directory named like {@code value} can only be its own, see {@link
+   * #LEGACY_OWNED}.
+   */
+  static boolean ownsLegacyDirectory(String value) {
+    return LEGACY_OWNED.matcher(value).matches();
+  }
+
+  private Object lockOf(Path branchDir) {
+    return branchLocks.computeIfAbsent(branchDir, dir -> new Object());
+  }
+
+  /**
+   * The report directory of a project branch below {@link #REPORT_ROOT}. Every read and write goes
+   * through it, so a legacy directory that provably belongs to the key is moved here on its first
+   * access, see {@link #migrateLegacy}.
+   *
+   * @throws IllegalArgumentException for an empty, dot-only or over-long project key or branch
+   */
+  private Path branchDir(String projectKey, String branch) throws IOException {
+    Path dir =
+        storageRoot
+            .resolve(REPORT_ROOT)
+            .resolve(segment(projectKey, "project key"))
+            .resolve(segment(branch, "branch"));
+    if (ownsLegacyDirectory(projectKey) && ownsLegacyDirectory(branch)) {
+      migrateLegacy(storageRoot.resolve(projectKey).resolve(branch), dir);
+    }
+    return dir;
+  }
+
+  /**
+   * Moves the legacy branch directory of a key that owns it (see {@link #LEGACY_OWNED}) to {@code
+   * dir}, once: one atomic rename under the branch lock, so a crash leaves either the old or the
+   * new directory and the next access finishes the job. Neither a symbolic link nor a directory
+   * below one is moved. When {@code dir} exists already it wins and the legacy directory stays
+   * untouched.
+   */
+  private void migrateLegacy(Path legacy, Path dir) throws IOException {
+    synchronized (lockOf(dir)) {
+      if (Files.exists(dir, LinkOption.NOFOLLOW_LINKS)
+          || !Files.isDirectory(legacy.getParent(), LinkOption.NOFOLLOW_LINKS)
+          || !Files.isDirectory(legacy, LinkOption.NOFOLLOW_LINKS)) {
+        return;
+      }
+      Files.createDirectories(dir.getParent());
+      beforeLegacyMove(legacy, dir);
+      try {
+        Files.move(legacy, dir, StandardCopyOption.ATOMIC_MOVE);
+      } catch (NoSuchFileException movedMeanwhile) {
+        return; // the Compute Engine, another process, moved it first
+      }
+      LOG.info("Moved legacy mutation reports {} to {}", legacy, dir);
+      try {
+        Files.deleteIfExists(legacy.getParent());
+      } catch (DirectoryNotEmptyException otherBranches) {
+        // the project's other legacy branches move on their own first access
+      }
+    }
+  }
+
+  /** Test seam: runs under the branch lock, right before a legacy directory is moved. */
+  void beforeLegacyMove(Path legacy, Path dir) {
+    // nothing in production
   }
 
   /**
@@ -563,7 +648,10 @@ public class MutationReportStorageService {
 
   /** Deletes every tool report of the branch, the legacy one included. */
   public void deleteReport(String projectKey, String branch) throws IOException {
-    Path branchDir = branchDir(projectKey, branch);
+    deleteBranch(branchDir(projectKey, branch));
+  }
+
+  private static void deleteBranch(Path branchDir) throws IOException {
     Files.deleteIfExists(branchDir.resolve(FILE_NAME));
     for (Path file : toolFiles(branchDir.resolve(TOOLS_DIR))) {
       Files.deleteIfExists(file);
@@ -595,20 +683,15 @@ public class MutationReportStorageService {
 
   /**
    * Deletes every report of a pull request branch ({@code pull-<n>} or {@code PR-<n>}) whose newest
-   * tool report is older than the pull request retention. Roots whose name starts with {@code @}
-   * (mutation state, CI handoff) are never entered.
+   * tool report is older than the pull request retention, below {@link #REPORT_ROOT} and in legacy
+   * directories not moved yet. No other root whose name starts with {@code @} (mutation state, CI
+   * handoff) is entered.
    */
   public void cleanupOldPRReports() {
-    if (!Files.isDirectory(storageRoot)) {
-      return;
-    }
     Map<Path, List<Path>> byBranch = new TreeMap<>();
-    try (Stream<Path> paths = Files.walk(storageRoot, REPORT_DEPTH + 1)) {
-      paths
-          .filter(this::isStoredReport)
-          .forEach(
-              path ->
-                  byBranch.computeIfAbsent(branchDirOf(path), d -> new ArrayList<>()).add(path));
+    try {
+      collectReports(storageRoot.resolve(REPORT_ROOT), byBranch);
+      collectReports(storageRoot, byBranch); // legacy directories not moved yet
     } catch (IOException e) {
       LOG.error("Failed to cleanup old PR reports", e);
       return;
@@ -616,12 +699,28 @@ public class MutationReportStorageService {
     byBranch.forEach(this::checkAndDeleteOldPRReports);
   }
 
+  /** Adds every report file below {@code base} to its branch directory. */
+  private static void collectReports(Path base, Map<Path, List<Path>> byBranch) throws IOException {
+    if (!Files.isDirectory(base)) {
+      return;
+    }
+    try (Stream<Path> paths = Files.walk(base, REPORT_DEPTH + 1)) {
+      paths
+          .filter(path -> isStoredReport(base, path))
+          .forEach(
+              path ->
+                  byBranch
+                      .computeIfAbsent(branchDirOf(base, path), d -> new ArrayList<>())
+                      .add(path));
+    }
+  }
+
   /**
    * A report file: {@code <project>/<branch>/current.json.gz} (legacy) or {@code
-   * <project>/<branch>/tools/<tool>.json.gz}, outside any {@code @} root.
+   * <project>/<branch>/tools/<tool>.json.gz} below {@code base}, outside any {@code @} root.
    */
-  private boolean isStoredReport(Path path) {
-    Path relative = storageRoot.relativize(path);
+  private static boolean isStoredReport(Path base, Path path) {
+    Path relative = base.relativize(path);
     if (relative.getNameCount() < REPORT_DEPTH || relative.getName(0).toString().startsWith("@")) {
       return false;
     }
@@ -632,9 +731,9 @@ public class MutationReportStorageService {
     return TOOLS_DIR.equals(relative.getName(2).toString()) && isToolFile(path);
   }
 
-  private Path branchDirOf(Path report) {
+  private static Path branchDirOf(Path base, Path report) {
     Path parent = report.getParent();
-    return storageRoot.relativize(parent).getNameCount() == 2 ? parent : parent.getParent();
+    return base.relativize(parent).getNameCount() == 2 ? parent : parent.getParent();
   }
 
   private void checkAndDeleteOldPRReports(Path branchDir, List<Path> reports) {
@@ -650,26 +749,11 @@ public class MutationReportStorageService {
       }
       long cutoff = System.currentTimeMillis() - (prRetentionDays * DAY_MILLIS);
       if (newest < cutoff) {
-        deleteReport(branchDir.getParent().getFileName().toString(), branch);
+        deleteBranch(branchDir);
         LOG.info("Deleted old PR mutation reports: {}", branchDir);
       }
     } catch (IOException e) {
       LOG.error("Failed to check/delete old PR reports: " + branchDir, e);
     }
-  }
-
-  /**
-   * The one path segment a project key or branch becomes: characters outside SonarQube's key
-   * alphabet turn into {@code _}. A segment made only of dots is refused, because {@code .} and
-   * {@code ..} pass that replacement unchanged and would resolve outside the storage root. The
-   * refusal is an {@link IllegalArgumentException}, which the web service engine answers with 400.
-   */
-  static String sanitize(String input) {
-    if (input == null) return "unknown";
-    String segment = input.replaceAll("[^a-zA-Z0-9._-]", "_");
-    if (segment.isEmpty() || segment.chars().allMatch(c -> c == '.')) {
-      throw new IllegalArgumentException("Invalid project key or branch: " + segment);
-    }
-    return segment;
   }
 }

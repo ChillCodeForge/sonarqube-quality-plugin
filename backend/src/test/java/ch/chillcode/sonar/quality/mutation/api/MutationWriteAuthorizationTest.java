@@ -201,6 +201,35 @@ class MutationWriteAuthorizationTest {
     verify(request, never()).header(anyString());
   }
 
+  /**
+   * {@code a:b} and {@code a_b} once shared one report directory; now no action of one key sees or
+   * changes the other's report.
+   */
+  @Test
+  void keysThatOnceSharedADirectoryNeverSeeEachOthersReport() throws Exception {
+    assertNull(upload(scanner("a:b"), "a:b").status());
+    Map<String, byte[]> before = storedFiles();
+    LocalConnector browsesAndScans =
+        call ->
+            "api/components/show".equals(call.getPath())
+                ? LocalConnectors.answer(200, "{}")
+                : scanner("a_b").call(call);
+
+    for (String read : new String[] {"summary", "status"}) {
+      RecordingResponse response = call(read, request(browsesAndScans, "a_b", null));
+      assertTrue(response.body().contains("\"hasReport\":false"), read + ": " + response.body());
+    }
+    assertEquals(404, call("download", request(browsesAndScans, "a_b", null)).status());
+    assertTrue(call("badge", request(browsesAndScans, "a_b", null)).body().contains("no report"));
+    assertNull(call("delete", request(browsesAndScans, "a_b", null)).status());
+    assertSameFiles(before, storedFiles());
+
+    assertNull(upload(browsesAndScans, "a_b").status());
+    Map<String, byte[]> after = storedFiles();
+    assertEquals(2, after.size());
+    before.forEach((path, bytes) -> assertArrayEquals(bytes, after.get(path), path));
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"upload", "delete"})
   void refusesAnUnauthorizedCallerBeforeReadingTheBody(String key) throws Exception {

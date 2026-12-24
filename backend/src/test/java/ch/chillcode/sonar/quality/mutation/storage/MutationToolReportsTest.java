@@ -309,7 +309,11 @@ class MutationToolReportsTest {
         out.write(body.getBytes(StandardCharsets.UTF_8));
       }
     }
-    return file;
+    // Where it lives after the first access moved the branch below @mutation-reports.
+    return root.resolve("@mutation-reports")
+        .resolve(project)
+        .resolve(branch)
+        .resolve(file.getFileName());
   }
 
   @Test
@@ -443,8 +447,8 @@ class MutationToolReportsTest {
   @Test
   void aStaleLegacyReportIsIgnoredToo(@TempDir Path root) throws IOException {
     MutationReportStorageService storage = storage(root, 3);
-    Path legacy = writeLegacy(root, "proj", "main", null);
-    setAge(legacy, 10 * DAY);
+    writeLegacy(root, "proj", "main", null);
+    setAge(root.resolve("proj/main/current.json.gz"), 10 * DAY); // still in the legacy layout
     storage.storeReport(parsed(PIT, "proj", "main"));
 
     assertEquals(4, storage.loadReport("proj", "main").getSummary().getTotal());
@@ -465,7 +469,9 @@ class MutationToolReportsTest {
     assertFalse(Files.exists(pit));
     assertFalse(Files.exists(py));
     assertNull(storage.loadReport("proj", "main"));
-    assertFalse(Files.exists(root.resolve("proj")), "empty directories are removed");
+    assertFalse(Files.exists(root.resolve("proj")), "the legacy directory was moved");
+    assertFalse(
+        Files.exists(root.resolve("@mutation-reports/proj")), "empty directories are removed");
   }
 
   @Test

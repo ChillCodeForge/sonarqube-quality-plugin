@@ -27,26 +27,34 @@ import org.sonar.api.config.Configuration;
 
 class MutationReportStorageServiceTest {
 
-  @Test
-  void keepsAKeyInSonarQubesAlphabet() {
-    assertEquals("Haembina_dosiary", MutationReportStorageService.sanitize("Haembina_dosiary"));
-  }
-
-  @Test
-  void replacesASeparatorSoAKeyStaysOneSegment() {
-    assertEquals("feature_x", MutationReportStorageService.sanitize("feature/x"));
-  }
-
-  @Test
-  void namesAMissingKeyUnknown() {
-    assertEquals("unknown", MutationReportStorageService.sanitize(null));
-  }
-
   @ParameterizedTest
   @ValueSource(strings = {"", ".", "..", "..."})
-  void refusesASegmentThatWouldLeaveTheStorageRoot(String segment) {
-    assertThrows(
-        IllegalArgumentException.class, () -> MutationReportStorageService.sanitize(segment));
+  void refusesASegmentThatWouldLeaveTheStorageRoot(String segment, @TempDir Path tempDir) {
+    MutationReportStorageService storage = new MutationReportStorageService(storageAt(tempDir, 14));
+
+    assertThrows(IllegalArgumentException.class, () -> storage.loadReport(segment, "main"));
+    assertThrows(IllegalArgumentException.class, () -> storage.loadReport("my-project", segment));
+    assertThrows(IllegalArgumentException.class, () -> store(storage, segment, "main"));
+    assertThrows(IllegalArgumentException.class, () -> storage.deleteReport("my-project", segment));
+  }
+
+  @Test
+  void refusesAReportWithoutProjectOrBranch(@TempDir Path tempDir) {
+    MutationReportStorageService storage = new MutationReportStorageService(storageAt(tempDir, 14));
+
+    assertThrows(IllegalArgumentException.class, () -> store(storage, null, "main"));
+    assertThrows(IllegalArgumentException.class, () -> store(storage, "my-project", null));
+  }
+
+  @Test
+  void refusesAnOverLongProjectKeyOrBranch(@TempDir Path tempDir) {
+    MutationReportStorageService storage = new MutationReportStorageService(storageAt(tempDir, 14));
+    String longest = "a".repeat(255);
+    String tooLong = "a".repeat(256);
+
+    assertDoesNotThrow(() -> storage.loadReport(longest, longest));
+    assertThrows(IllegalArgumentException.class, () -> storage.loadReport(tooLong, "main"));
+    assertThrows(IllegalArgumentException.class, () -> storage.loadReport("my-project", tooLong));
   }
 
   @Test
@@ -173,7 +181,7 @@ class MutationReportStorageServiceTest {
 
     assertNull(storage.loadReport("my-project", "feature"));
     assertNotNull(storage.loadReport("my-project", "main"));
-    assertTrue(Files.isDirectory(tempDir.resolve("my-project")));
+    assertTrue(Files.isDirectory(tempDir.resolve("@mutation-reports/my-project")));
   }
 
   @Test
@@ -238,7 +246,7 @@ class MutationReportStorageServiceTest {
     ageByDays(store(storage, "my-project", "pull-1"), 30);
 
     try (MockedStatic<Files> ignored =
-        filesFailing("walk", tempDir, new IOException("unreadable"))) {
+        filesFailing("walk", tempDir.resolve("@mutation-reports"), new IOException("unreadable"))) {
       assertDoesNotThrow(storage::cleanupOldPRReports);
     }
     assertNotNull(storage.loadReport("my-project", "pull-1"));

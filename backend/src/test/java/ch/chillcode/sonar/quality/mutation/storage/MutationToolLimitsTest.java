@@ -79,8 +79,8 @@ class MutationToolLimitsTest {
 
     assertTrue(refused.getMessage().contains("8"), refused.getMessage());
     assertEquals(8, tools(storage, "main").size());
-    assertFalse(Files.exists(root.resolve("proj/main/tools/t9.json.gz")));
-    try (var entries = Files.list(root.resolve("proj/main/tools"))) {
+    assertFalse(Files.exists(root.resolve("@mutation-reports/proj/main/tools/t9.json.gz")));
+    try (var entries = Files.list(root.resolve("@mutation-reports/proj/main/tools"))) {
       assertEquals(8, entries.count(), "no temporary file is left behind");
     }
   }
@@ -285,13 +285,17 @@ class MutationToolLimitsTest {
   private static final ObjectMapper MAPPER =
       new ObjectMapper().registerModule(new JavaTimeModule());
 
+  /**
+   * Writes a legacy report (plugin 1.1.0 and older, legacy directory layout) and returns where it
+   * lives after the first access has moved the branch below {@code @mutation-reports}.
+   */
   private static Path writeLegacy(Path root, String branch) throws IOException {
     Path file = root.resolve("proj").resolve(branch).resolve("current.json.gz");
     Files.createDirectories(file.getParent());
     try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(file))) {
       MAPPER.writeValue(out, parsed(STRYKER, "proj", branch));
     }
-    return file;
+    return root.resolve("@mutation-reports/proj").resolve(branch).resolve("current.json.gz");
   }
 
   @Test
@@ -380,7 +384,7 @@ class MutationToolLimitsTest {
       throws IOException {
     Path tool = storage.storeReport(parsed(PIT, "proj", branch));
     setAge(tool, 30 * DAY);
-    Path decoyPath = root.resolve("proj").resolve(branch).resolve(decoy);
+    Path decoyPath = root.resolve("@mutation-reports/proj").resolve(branch).resolve(decoy);
     Files.createDirectories(decoyPath.getParent());
     if (decoy.endsWith("/")) {
       Files.createDirectories(decoyPath);
@@ -403,13 +407,13 @@ class MutationToolLimitsTest {
     for (Path tool : List.of(other, badName, dirName, legacyDir)) {
       assertFalse(Files.exists(tool), tool.toString());
     }
-    assertTrue(Files.exists(root.resolve("proj/pull-1/other/x.json.gz")));
-    assertTrue(Files.exists(root.resolve("proj/pull-2/tools/_x.json.gz")));
+    assertTrue(Files.exists(root.resolve("@mutation-reports/proj/pull-1/other/x.json.gz")));
+    assertTrue(Files.exists(root.resolve("@mutation-reports/proj/pull-2/tools/_x.json.gz")));
   }
 
   /**
-   * Without the {@code @} guard, the old file under {@code @ci-handoff} would make the cleanup
-   * delete {@code _ci-handoff/pull-3}, the directory {@code sanitize("@ci-handoff")} names.
+   * Without the {@code @} guard, the walk over legacy directories would take {@code @ci-handoff}
+   * for a project and delete its old {@code pull-3} file.
    */
   @Test
   void pullRequestCleanupNeverActsOnAnAtRoot(@TempDir Path root) throws IOException {
