@@ -144,6 +144,15 @@ class MutationWebServiceTest {
     assertNotNull(controller.action("delete"));
     assertTrue(controller.action("delete").isPost());
     assertNotNull(controller.action("badge"));
+
+    WebService.Action stateDelete = controller.action("state_delete");
+    assertNotNull(stateDelete);
+    assertTrue(stateDelete.isPost());
+    assertEquals("1.3", stateDelete.since());
+    assertTrue(stateDelete.param("projectKey").isRequired());
+    assertFalse(stateDelete.param("branch").isRequired());
+    assertTrue(stateDelete.param("name").isRequired());
+    assertNull(stateDelete.responseExample(), "a POST action needs no response example");
   }
 
   @Test

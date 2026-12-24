@@ -68,7 +68,14 @@ public final class ProjectScanPermission {
    */
   public static boolean authorize(LocalConnector connector, Response response, String projectKey)
       throws IOException {
-    Result result = check(connector, projectKey);
+    return answer(check(connector, projectKey), response);
+  }
+
+  /**
+   * Writes the 401 / 403 text answer (text/plain) for a non-ALLOWED result; returns true iff
+   * ALLOWED.
+   */
+  static boolean answer(Result result, Response response) throws IOException {
     if (result == Result.ALLOWED) {
       return true;
     }
@@ -82,7 +89,7 @@ public final class ProjectScanPermission {
   }
 
   /** ALLOWED for a logged-in caller, UNAUTHENTICATED for an anonymous one, else FORBIDDEN. */
-  private static Result identity(LocalConnector.LocalResponse response) {
+  static Result identity(LocalConnector.LocalResponse response) {
     if (response.getStatus() == 401) {
       return Result.UNAUTHENTICATED;
     }
@@ -102,7 +109,7 @@ public final class ProjectScanPermission {
   }
 
   /** A GET through the local connector, carrying the outer caller's identity unchanged. */
-  private static final class LocalGet implements LocalConnector.LocalRequest {
+  static final class LocalGet implements LocalConnector.LocalRequest {
     private final String path;
     private final Map<String, String> params;
 

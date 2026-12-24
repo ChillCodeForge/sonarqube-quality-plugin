@@ -1,6 +1,7 @@
 package ch.chillcode.sonar.quality.mutation.api;
 
 import ch.chillcode.sonar.quality.auth.ProjectScanPermission;
+import ch.chillcode.sonar.quality.auth.SystemAdminPermission;
 import ch.chillcode.sonar.quality.mutation.model.NormalizedMutationReport;
 import ch.chillcode.sonar.quality.mutation.parser.MutationReportAggregator;
 import ch.chillcode.sonar.quality.mutation.parser.MutationReportGuard;
@@ -218,6 +219,22 @@ public class MutationWebService implements WebService {
         .setDescription(DESC_PROJECT_KEY);
     stateDownloadAction.createParam(PARAM_BRANCH).setRequired(false).setDescription(DESC_BRANCH);
     stateDownloadAction.createParam(PARAM_NAME).setRequired(true).setDescription(DESC_STATE_NAME);
+
+    NewAction stateDeleteAction =
+        controller
+            .createAction("state_delete")
+            .setDescription(
+                "Delete a stored raw mutation-tool state file, for example one a tool no longer"
+                    + " reads. Requires the global 'Administer System' permission.")
+            .setSince("1.3")
+            .setPost(true)
+            .setHandler(this::handleStateDelete);
+    stateDeleteAction
+        .createParam(PARAM_PROJECT_KEY)
+        .setRequired(true)
+        .setDescription(DESC_PROJECT_KEY);
+    stateDeleteAction.createParam(PARAM_BRANCH).setRequired(false).setDescription(DESC_BRANCH);
+    stateDeleteAction.createParam(PARAM_NAME).setRequired(true).setDescription(DESC_STATE_NAME);
 
     controller.done();
   }
@@ -584,6 +601,41 @@ public class MutationWebService implements WebService {
       Channels.newInputStream(channel).transferTo(output);
     } catch (NoSuchFileException e) {
       writeText(response, 404, NOT_FOUND);
+    }
+  }
+
+  /**
+   * Deletes one state file. Only a system administrator may: unlike upload and download, the action
+   * is no part of a CI run, and Execute Analysis on the project is not enough.
+   */
+  private void handleStateDelete(Request request, Response response) throws Exception {
+    if (!SystemAdminPermission.authorize(request.localConnector(), response)) {
+      return;
+    }
+    String projectKey = request.mandatoryParam(PARAM_PROJECT_KEY);
+    String branch = branchOf(request);
+    String name = stateNameOf(request, response);
+    if (name == null) {
+      return;
+    }
+    boolean deleted;
+    try {
+      deleted = storage.deleteState(projectKey, branch, name);
+    } catch (IllegalArgumentException e) {
+      writeText(response, 400, BAD_REQUEST + e.getMessage());
+      return;
+    }
+    if (!deleted) {
+      writeText(response, 404, NOT_FOUND);
+      return;
+    }
+    try (JsonWriter json = response.newJsonWriter()) {
+      json.beginObject()
+          .prop(PROP_STATUS, "deleted")
+          .prop(PROP_PROJECT_KEY, projectKey)
+          .prop(PROP_BRANCH, branch)
+          .prop(PARAM_NAME, name)
+          .endObject();
     }
   }
 

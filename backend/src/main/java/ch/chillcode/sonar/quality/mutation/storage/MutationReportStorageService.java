@@ -276,7 +276,7 @@ public class MutationReportStorageService {
       MessageDigest digest = sha256();
       long size = copyLimited(content, temp, digest);
       Path projectDir = dir.getParent();
-      synchronized (stateLocks.computeIfAbsent(projectDir, d -> new Object())) {
+      synchronized (stateLock(projectDir)) {
         sweepIdleState(projectDir, target);
         StateUsage usage = measureState(projectDir);
         checkStateQuota(usage, target, size);
@@ -306,6 +306,48 @@ public class MutationReportStorageService {
   public Path findState(String projectKey, String branch, String name) {
     Path file = statePath(projectKey, branch, name);
     return Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) ? file : null;
+  }
+
+  /**
+   * Deletes the state {@code name} of the project's branch, and the branch and project directories
+   * this empties, under the project's state lock. A link is never followed nor deleted.
+   *
+   * @return false when there is no such state file
+   * @throws IllegalArgumentException for an invalid name, or an empty, dot-only or over-long
+   *     project key or branch
+   */
+  public boolean deleteState(String projectKey, String branch, String name) throws IOException {
+    Path file = statePath(projectKey, branch, name);
+    Path projectDir = file.getParent().getParent();
+    synchronized (stateLock(projectDir)) {
+      if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+        return false;
+      }
+      Files.delete(file);
+      LOG.info(
+          "Deleted mutation state: project={}, branch={}, name={}",
+          projectDir.getFileName(),
+          file.getParent().getFileName(),
+          name);
+      if (removeIfEmpty(file.getParent())) {
+        removeIfEmpty(projectDir);
+      }
+      return true;
+    }
+  }
+
+  private Object stateLock(Path projectDir) {
+    return stateLocks.computeIfAbsent(projectDir, dir -> new Object());
+  }
+
+  /** Removes an empty directory; one that still holds something stays. True iff removed. */
+  private static boolean removeIfEmpty(Path dir) throws IOException {
+    try {
+      Files.delete(dir);
+      return true;
+    } catch (DirectoryNotEmptyException stillUsed) {
+      return false;
+    }
   }
 
   /**
@@ -343,20 +385,11 @@ public class MutationReportStorageService {
           budget--;
           Files.delete(state.getKey());
           LOG.info("Removed idle mutation state {}", state.getKey());
-          Path branchDir = state.getKey().getParent();
-          if (isEmptyDirectory(branchDir)) {
-            Files.delete(branchDir);
-          }
+          removeIfEmpty(state.getKey().getParent());
         }
       }
     } catch (IOException e) {
       LOG.warn("Sweep of idle mutation state in {} stopped: {}", projectDir, e.toString());
-    }
-  }
-
-  private static boolean isEmptyDirectory(Path dir) throws IOException {
-    try (Stream<Path> entries = Files.list(dir)) {
-      return entries.findAny().isEmpty();
     }
   }
 
