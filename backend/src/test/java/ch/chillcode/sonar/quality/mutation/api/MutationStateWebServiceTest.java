@@ -352,6 +352,37 @@ class MutationStateWebServiceTest {
     assertArrayEquals("previous".getBytes(), download(storage, null, "s.json").bodyBytes());
   }
 
+  @Test
+  void answersPayloadTooLargeNamingTheLimitWhenTheProjectQuotaIsFull() throws Exception {
+    Configuration config = mock(Configuration.class);
+    when(config.get("chillcode.mutation.storage")).thenReturn(Optional.of(root.toString()));
+    when(config.getInt("chillcode.mutation.state.maxFilesPerProject")).thenReturn(Optional.of(1));
+    MutationReportStorageService storage = new MutationReportStorageService(config);
+    assertEquals(200, statusOf(upload(storage, "main", "a.json", new byte[] {1})));
+
+    RecordingResponse response = upload(storage, "develop", "b.json", new byte[] {2});
+
+    assertEquals(413, response.status());
+    assertEquals("text/plain", response.mediaType());
+    assertTrue(response.body().contains("limit of 1 files"), response.body());
+    assertEquals(1, storedFiles().size());
+    assertEquals(200, statusOf(upload(storage, "main", "a.json", new byte[] {3, 4})));
+  }
+
+  @Test
+  void aDownloadMarksTheStateAsUsed() throws Exception {
+    MutationReportStorageService storage = storage(1024);
+    upload(storage, null, "s.json", new byte[] {1});
+    Path file = root.resolve("@mutation-state/proj/main/s.json");
+    java.nio.file.attribute.FileTime old =
+        java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 86_400_000L * 90);
+    Files.setLastModifiedTime(file, old);
+
+    assertEquals(200, statusOf(download(storage, null, "s.json")));
+
+    assertTrue(Files.getLastModifiedTime(file).compareTo(old) > 0);
+  }
+
   // --- storage semantics ---------------------------------------------------
 
   @Test

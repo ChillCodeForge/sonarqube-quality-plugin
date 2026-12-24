@@ -16,8 +16,12 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributeView;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -51,6 +55,12 @@ public class MutationReportStorageService {
   private int toolRetentionDays;
   private int maxToolsPerBranch;
   private long maxStateSize;
+  private int maxStateFiles;
+  private long maxStateBytes;
+  private int stateIdleDays;
+  private int stateSweepBudget = STATE_SWEEP_BUDGET;
+  private Clock clock = Clock.systemUTC();
+  private final Map<Path, Object> stateLocks = new ConcurrentHashMap<>();
 
   private static final String FILE_NAME = "current.json.gz";
   private static final int REPORT_DEPTH = 3;
@@ -59,6 +69,18 @@ public class MutationReportStorageService {
 
   /** Largest raw mutation-state file (64 MiB) unless {@code chillcode.mutation.state.maxSize}. */
   static final long DEFAULT_MAX_STATE_SIZE = 64L * 1024 * 1024;
+
+  /** Most state files one project may hold, over all branches and names, by default. */
+  static final int DEFAULT_MAX_STATE_FILES = 128;
+
+  /** Most state bytes one project may hold, over all branches and names, by default (1 GiB). */
+  static final long DEFAULT_MAX_STATE_BYTES = 1024L * 1024 * 1024;
+
+  /** Days a state file may go neither uploaded nor downloaded before it is removed, by default. */
+  static final int DEFAULT_STATE_IDLE_DAYS = 60;
+
+  /** Most idle state files one {@code state_upload} removes, so a sweep stays cheap. */
+  static final int STATE_SWEEP_BUDGET = 64;
 
   public MutationReportStorageService() {
     this.storageRoot = Path.of(DEFAULT_ROOT);
@@ -69,6 +91,9 @@ public class MutationReportStorageService {
     this.toolRetentionDays = DEFAULT_TOOL_RETENTION_DAYS;
     this.maxToolsPerBranch = DEFAULT_MAX_TOOLS_PER_BRANCH;
     this.maxStateSize = DEFAULT_MAX_STATE_SIZE;
+    this.maxStateFiles = DEFAULT_MAX_STATE_FILES;
+    this.maxStateBytes = DEFAULT_MAX_STATE_BYTES;
+    this.stateIdleDays = DEFAULT_STATE_IDLE_DAYS;
   }
 
   private void ensureStorageDirectory() {
@@ -102,12 +127,57 @@ public class MutationReportStorageService {
               .orElse(DEFAULT_MAX_TOOLS_PER_BRANCH);
       this.maxStateSize =
           config.getLong("chillcode.mutation.state.maxSize").orElse(DEFAULT_MAX_STATE_SIZE);
+      this.maxStateFiles =
+          atLeast(
+              config
+                  .getInt("chillcode.mutation.state.maxFilesPerProject")
+                  .orElse(DEFAULT_MAX_STATE_FILES),
+              1,
+              DEFAULT_MAX_STATE_FILES,
+              "chillcode.mutation.state.maxFilesPerProject");
+      this.maxStateBytes =
+          atLeast(
+              config
+                  .getLong("chillcode.mutation.state.maxBytesPerProject")
+                  .orElse(DEFAULT_MAX_STATE_BYTES),
+              1L,
+              DEFAULT_MAX_STATE_BYTES,
+              "chillcode.mutation.state.maxBytesPerProject");
+      this.stateIdleDays =
+          atLeast(
+              config.getInt("chillcode.mutation.state.idleDays").orElse(DEFAULT_STATE_IDLE_DAYS),
+              0,
+              DEFAULT_STATE_IDLE_DAYS,
+              "chillcode.mutation.state.idleDays");
       ensureStorageDirectory();
     }
   }
 
   public long getMaxReportSize() {
     return maxReportSize;
+  }
+
+  /**
+   * The configured value, or {@code fallback} with a warning when it is below {@code minimum}: a
+   * mistyped limit must not turn every upload into 413.
+   */
+  private static <T extends Number & Comparable<T>> T atLeast(
+      T value, T minimum, T fallback, String key) {
+    if (value.compareTo(minimum) < 0) {
+      LOG.warn("{}={} is below {}, using the default {}", key, value, minimum, fallback);
+      return fallback;
+    }
+    return value;
+  }
+
+  /** Test seam: the time idle state is measured against. */
+  void setClock(Clock clock) {
+    this.clock = clock;
+  }
+
+  /** Test seam: how many idle state files one upload may remove. */
+  void setStateSweepBudget(int budget) {
+    this.stateSweepBudget = budget;
   }
 
   /**
@@ -149,8 +219,20 @@ public class MutationReportStorageService {
   public record StoredState(
       String projectKey, String branch, String name, long size, String sha256, Instant updatedAt) {}
 
+  /**
+   * A state upload that would take the project above its state quota (files or bytes); nothing of
+   * it was kept.
+   */
+  public static final class StateQuotaException extends StateTooLargeException {
+    private static final long serialVersionUID = 1L;
+
+    public StateQuotaException(String message) {
+      super(message);
+    }
+  }
+
   /** A state upload above {@link #getMaxStateSize()}; nothing of it was kept. */
-  public static final class StateTooLargeException extends IOException {
+  public static class StateTooLargeException extends IOException {
     private static final long serialVersionUID = 1L;
 
     public StateTooLargeException(String message) {
@@ -170,12 +252,18 @@ public class MutationReportStorageService {
    * Stores {@code content} byte for byte as the state {@code name} of the project's branch,
    * replacing only that file. The bytes stream into a temporary file in the same directory and move
    * over the target atomically, so a reader sees the old or the new state, never a mix. Above the
-   * size limit, or when the stream fails, the temporary file is removed and the previous state
-   * stays.
+   * size limit, above the project's quota, or when the stream fails, the temporary file is removed
+   * and the previous state stays.
+   *
+   * <p>Under the project's lock, the project's idle state is swept first (see {@link
+   * #sweepIdleState}), then the quota is checked and the file moved into place, so two parallel
+   * uploads cannot both pass at the boundary. A replacement counts with its new size minus the old
+   * one and never fails on the file count.
    *
    * @throws IllegalArgumentException for an invalid name, or an empty, dot-only or over-long
    *     project key or branch
    * @throws StateTooLargeException when the content exceeds {@link #getMaxStateSize()}
+   * @throws StateQuotaException when the project would exceed its file or byte quota
    */
   public StoredState storeState(String projectKey, String branch, String name, InputStream content)
       throws IOException {
@@ -187,7 +275,15 @@ public class MutationReportStorageService {
     try {
       MessageDigest digest = sha256();
       long size = copyLimited(content, temp, digest);
-      Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+      Path projectDir = dir.getParent();
+      synchronized (stateLocks.computeIfAbsent(projectDir, d -> new Object())) {
+        sweepIdleState(projectDir, target);
+        StateUsage usage = measureState(projectDir);
+        checkStateQuota(usage, target, size);
+        Files.move(
+            temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        Files.setLastModifiedTime(target, FileTime.from(clock.instant()));
+      }
       LOG.info(
           "Stored mutation state: project={}, branch={}, name={}, size={} bytes",
           dir.getParent().getFileName(),
@@ -210,6 +306,116 @@ public class MutationReportStorageService {
   public Path findState(String projectKey, String branch, String name) {
     Path file = statePath(projectKey, branch, name);
     return Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) ? file : null;
+  }
+
+  /**
+   * Records a download of a state file as use, so the idle sweep keeps it: its modification time
+   * becomes now. The link itself, never its target, is touched.
+   */
+  public void markStateUsed(Path file) throws IOException {
+    Files.getFileAttributeView(file, BasicFileAttributeView.class, LinkOption.NOFOLLOW_LINKS)
+        .setTimes(FileTime.from(clock.instant()), null, null);
+  }
+
+  /** Files and bytes one project's state holds, and the sizes by file. */
+  private record StateUsage(int files, long bytes, Map<Path, Long> sizes) {}
+
+  /**
+   * Removes up to {@link #STATE_SWEEP_BUDGET} of the project's state files that went neither
+   * uploaded nor downloaded for {@code chillcode.mutation.state.idleDays} days or longer (a file
+   * exactly that old goes), and the branch directories this empties. Links are neither followed nor
+   * removed, and neither is {@code inUse}, the file being replaced. A sweep error is logged and
+   * ends the sweep; the upload goes on.
+   */
+  private void sweepIdleState(Path projectDir, Path inUse) {
+    if (stateIdleDays == 0) {
+      return;
+    }
+    long cutoff = clock.millis() - stateIdleDays * DAY_MILLIS;
+    int budget = stateSweepBudget;
+    try {
+      for (Map.Entry<Path, BasicFileAttributes> state : stateFiles(projectDir).entrySet()) {
+        if (budget == 0) {
+          return;
+        }
+        if (!state.getKey().equals(inUse)
+            && state.getValue().lastModifiedTime().toMillis() <= cutoff) {
+          budget--;
+          Files.delete(state.getKey());
+          LOG.info("Removed idle mutation state {}", state.getKey());
+          Path branchDir = state.getKey().getParent();
+          if (isEmptyDirectory(branchDir)) {
+            Files.delete(branchDir);
+          }
+        }
+      }
+    } catch (IOException e) {
+      LOG.warn("Sweep of idle mutation state in {} stopped: {}", projectDir, e.toString());
+    }
+  }
+
+  private static boolean isEmptyDirectory(Path dir) throws IOException {
+    try (Stream<Path> entries = Files.list(dir)) {
+      return entries.findAny().isEmpty();
+    }
+  }
+
+  /** Files and bytes of the project's state, see {@link #stateFiles}. */
+  private static StateUsage measureState(Path projectDir) throws IOException {
+    Map<Path, Long> sizes = new HashMap<>();
+    long bytes = 0;
+    for (Map.Entry<Path, BasicFileAttributes> state : stateFiles(projectDir).entrySet()) {
+      sizes.put(state.getKey(), state.getValue().size());
+      bytes += state.getValue().size();
+    }
+    return new StateUsage(sizes.size(), bytes, sizes);
+  }
+
+  /**
+   * The project's state files ({@code <project>/<branch>/<name>}), found without following links:
+   * regular files with a valid state name in real branch directories. Temporary files of uploads in
+   * flight and links do not count.
+   */
+  private static Map<Path, BasicFileAttributes> stateFiles(Path projectDir) throws IOException {
+    Map<Path, BasicFileAttributes> files = new TreeMap<>();
+    if (!Files.isDirectory(projectDir, LinkOption.NOFOLLOW_LINKS)) {
+      return files;
+    }
+    try (Stream<Path> branches = Files.list(projectDir)) {
+      for (Path branchDir : branches.toList()) {
+        if (!Files.isDirectory(branchDir, LinkOption.NOFOLLOW_LINKS)) {
+          continue;
+        }
+        try (Stream<Path> entries = Files.list(branchDir)) {
+          for (Path file : entries.toList()) {
+            BasicFileAttributes attributes =
+                Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (attributes.isRegularFile() && isValidStateName(file.getFileName().toString())) {
+              files.put(file, attributes);
+            }
+          }
+        }
+      }
+    }
+    return files;
+  }
+
+  private void checkStateQuota(StateUsage usage, Path target, long size)
+      throws StateQuotaException {
+    Long old = usage.sizes().get(target);
+    if (old == null && usage.files() + 1 > maxStateFiles) {
+      throw new StateQuotaException(
+          "Mutation state of this project would exceed the limit of "
+              + maxStateFiles
+              + " files (chillcode.mutation.state.maxFilesPerProject)");
+    }
+    long after = usage.bytes() - (old == null ? 0 : old) + size;
+    if (after > maxStateBytes) {
+      throw new StateQuotaException(
+          "Mutation state of this project would exceed the limit of "
+              + maxStateBytes
+              + " bytes (chillcode.mutation.state.maxBytesPerProject)");
+    }
   }
 
   private Path statePath(String projectKey, String branch, String name) {

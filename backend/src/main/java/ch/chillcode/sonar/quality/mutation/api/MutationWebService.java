@@ -569,6 +569,7 @@ public class MutationWebService implements WebService {
     // reader on the old file, so header and bytes always belong together.
     try (FileChannel channel =
         FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+      storage.markStateUsed(file); // a download is use: the idle sweep keeps the file
       MessageDigest digest = MutationReportStorageService.sha256();
       ByteBuffer buffer = ByteBuffer.allocate(8192);
       while (channel.read(buffer) != -1) {
