@@ -18,8 +18,6 @@ SWARM_COMMANDS = {
     for command in (
         "ps --filter desired-state=running --format '{{.ID}}|{{.CurrentState}}'",
         "inspect --format '{{if .UpdateStatus}}{{.UpdateStatus.State}}{{end}}'",
-        "inspect --format '{{range .Spec.TaskTemplate.ContainerSpec.Secrets}}"
-        "{{println .File.Name}}{{end}}'",
         "update --force",
     )
 }
@@ -144,6 +142,7 @@ class DeployTest(unittest.TestCase):
             "PLUGIN": str(self.plugins / JAR),
             "DEPLOY_KEY_B64": "a2V5",
             "SWARM_KEY_B64": "a2V5",
+            # The secret file the service mounts; the deploy must not care.
             "TOKEN_FILE": "chillcode_mutation_upload_token",
             **dict.fromkeys(SWITCHES, ""),
             **overrides,
@@ -222,7 +221,6 @@ class DeployTest(unittest.TestCase):
 
     def test_touches_nothing_when_a_check_fails(self):
         failures = {
-            "no upload token": {"TOKEN_FILE": "other"},
             "no swarm key": {"SWARM_KEY_B64": ""},
             "manager refuses ps": {"REFUSE": " ps "},
             "manager refuses the update state": {"REFUSE": "UpdateStatus"},
@@ -239,11 +237,25 @@ class DeployTest(unittest.TestCase):
                 self.assertEqual(self.loaded(), [])
                 self.assertEqual(self.files()[JAR], "old\n")
 
-    def test_does_not_blame_the_token_when_the_manager_refuses(self):
-        result = self.deploy(REFUSE=".File.Name")
+    def test_deploys_with_and_without_the_former_upload_token_mount(self):
+        """The plugin no longer reads the upload token, so its Swarm secret may stay or go."""
+        for mounted in ("chillcode_mutation_upload_token", "other", ""):
+            with self.subTest(mounted=mounted):
+                self.doCleanups()
+                self.setUp()
+                result = self.deploy(TOKEN_FILE=mounted)
 
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("does not mount", result.stderr)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.loaded(), ["new"])
+                self.assertEqual(self.files(), {JAR: "new\n"})
+
+    def test_never_reads_or_changes_the_service_secrets(self):
+        result = self.deploy(REFUSE="Secrets")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.tmp / "calls").read_text()
+        self.assertNotIn("Secrets", calls)
+        self.assertNotIn("secret", calls)
 
 
 if __name__ == "__main__":
