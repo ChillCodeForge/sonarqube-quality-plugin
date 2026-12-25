@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -35,6 +36,9 @@ import org.sonar.api.config.Configuration;
  * Report directories are injective in project key and branch ({@code @mutation-reports}), and a
  * legacy directory is used only by the one key that provably owns it, moved on first access.
  */
+// Tests with latches and extra threads: a wrong lock fails within the timeout instead of hanging
+// (a separate thread, so a test stuck in a spin or monitor wait is abandoned too).
+@Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class MutationReportLayoutTest {
 
   private static final ObjectMapper MAPPER =

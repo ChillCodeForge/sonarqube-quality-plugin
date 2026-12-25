@@ -27,12 +27,16 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.sonar.api.config.Configuration;
 
 /** Review 836 on PR #95: tool cap, legacy replacement by explicit tools, case, test gaps. */
+// Tests with latches and extra threads: a wrong lock fails within the timeout instead of hanging
+// (a separate thread, so a test stuck in a spin or monitor wait is abandoned too).
+@Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class MutationToolLimitsTest {
 
   private static final long DAY = 86_400_000L;

@@ -279,6 +279,7 @@ public class MutationReportStorageService {
       long size = copyLimited(content, temp, digest);
       Path projectDir = dir.getParent();
       synchronized (stateLock(projectDir)) {
+        insideStateLock(projectDir);
         sweepIdleState(projectDir, target);
         StateUsage usage = measureState(projectDir);
         checkStateQuota(usage, target, size);
@@ -734,6 +735,11 @@ public class MutationReportStorageService {
     public ToolLimitException(String message) {
       super(message);
     }
+  }
+
+  /** Test seam: runs under the project's state lock, before the sweep and the quota check. */
+  void insideStateLock(Path projectDir) {
+    // nothing in production
   }
 
   /** Test seam: runs under the branch lock, right before the tool count is checked. */

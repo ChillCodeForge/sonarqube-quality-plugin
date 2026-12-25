@@ -25,9 +25,12 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -38,6 +41,9 @@ import org.sonar.api.config.Configuration;
  * The per-project state quota (files and bytes over all branches and names) and the idle sweep that
  * frees it (#92).
  */
+// Tests with latches and extra threads: a wrong lock fails within the timeout instead of hanging
+// (a separate thread, so a test stuck in a spin or monitor wait is abandoned too).
+@Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class MutationStateQuotaTest {
 
   private static final Instant NOW = Instant.parse("2026-12-24T12:00:00Z");
@@ -220,6 +226,77 @@ class MutationStateQuotaTest {
         "exactly one wins: " + first.get() + " / " + second.get());
     Throwable loser = first.get() == null ? second.get() : first.get();
     assertTrue(loser instanceof StateQuotaException, String.valueOf(loser));
+  }
+
+  /**
+   * The quota check and the move run under the project's state lock: while one upload is held
+   * inside the locked step, a second upload of the same project waits on that lock (BLOCKED in
+   * storeState, never inside the step), and once the first finishes, the second is refused.
+   */
+  @Test
+  void aSecondUploadWaitsOnTheStateLockAndIsThenRefused() throws Exception {
+    CountDownLatch firstInside = new CountDownLatch(1);
+    CountDownLatch releaseFirst = new CountDownLatch(1);
+    AtomicInteger entries = new AtomicInteger();
+    MutationReportStorageService storage =
+        new MutationReportStorageService(config(1, null, null)) {
+          @Override
+          void insideStateLock(Path projectDir) {
+            if (entries.incrementAndGet() == 1) {
+              firstInside.countDown();
+              awaitQuietly(releaseFirst);
+            }
+          }
+        };
+    storage.setClock(Clock.fixed(NOW, ZoneOffset.UTC));
+    AtomicReference<Throwable> first = new AtomicReference<>();
+    AtomicReference<Throwable> second = new AtomicReference<>();
+    Thread one = new Thread(() -> first.set(upload(storage, "a.bin")));
+    Thread two = new Thread(() -> second.set(upload(storage, "b.bin")));
+    one.start();
+    assertTrue(firstInside.await(10, TimeUnit.SECONDS), "the first upload never took the lock");
+
+    two.start();
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (!blockedInStoreState(two) && entries.get() == 1 && System.nanoTime() < deadline) {
+      Thread.onSpinWait();
+    }
+    boolean blocked = blockedInStoreState(two);
+    int entriesWhileHeld = entries.get();
+    releaseFirst.countDown();
+    one.join();
+    two.join();
+
+    assertEquals(1, entriesWhileHeld, "the second upload entered the locked step");
+    assertTrue(blocked, "the second upload did not wait on the state lock");
+    assertNull(first.get());
+    assertTrue(second.get() instanceof StateQuotaException, String.valueOf(second.get()));
+    assertEquals(
+        List.of(state("proj", "main", "a.bin")), filesUnder(root.resolve("@mutation-state")));
+  }
+
+  private static boolean blockedInStoreState(Thread thread) {
+    StackTraceElement[] stack = thread.getStackTrace();
+    return thread.getState() == Thread.State.BLOCKED
+        && stack.length > 0
+        && stack[0].getMethodName().equals("storeState");
+  }
+
+  private static void awaitQuietly(CountDownLatch latch) {
+    try {
+      latch.await();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private static Throwable upload(MutationReportStorageService storage, String name) {
+    try {
+      storage.storeState("proj", "main", name, new ByteArrayInputStream(new byte[1]));
+      return null;
+    } catch (IOException | RuntimeException e) {
+      return e;
+    }
   }
 
   /** Streams one byte, then waits until the other upload has streamed too, then finishes. */
