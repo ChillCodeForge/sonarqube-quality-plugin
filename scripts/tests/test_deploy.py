@@ -48,7 +48,7 @@ case "$host" in
     [ -z "$step" ] || [ "$step" != "$FAIL_FILES" ] || exit 1
     cmd=$(printf '%s' "$*" | sed "s#/home/omarchy#$FAKE/home#g")
     if [ -n "$step" ]; then
-      sed "s#/mnt/docker/volume#$FAKE/volume#; s#/home/omarchy#$FAKE/home#" | sh -c "$cmd" || exit 1
+      sed "s#/mnt/docker/volume#$FAKE/locked/volume#; s#/home/omarchy#$FAKE/home#" | sh -c "$cmd" || exit 1
     else
       sh -c "$cmd" || exit 1
     fi
@@ -86,13 +86,20 @@ cp "$1" "$to"
 [ -z "$TAMPER_UPLOAD" ] || echo changed > "$to"
 """
 
-# Drops the owner, which only exists on the real host, refuses to write straight
+# The plugin host's deploy user cannot traverse the plugin directory: the script
+# sees it as $FAKE/locked/volume/..., which does not exist, and only this fake sudo
+# maps it to the real $FAKE/volume/... (works for a root test run too). It also
+# drops the owner, which only exists on the real host, refuses to write straight
 # into a JAR name, fails a command that matches FAIL_SUDO, and records after each
 # command how many JARs the plugin directory holds.
 SUDO = r"""#!/bin/sh
 shift
 # shellcheck disable=SC2254 # FAIL_SUDO is a pattern
 [ -z "$FAIL_SUDO" ] || case "$*" in *$FAIL_SUDO*) exit 1 ;; esac
+for arg do
+  shift
+  set -- "$@" "$(printf '%s' "$arg" | sed "s#$FAKE/locked/#$FAKE/#g")"
+done
 case "$1" in
   install)
     shift 5
@@ -306,6 +313,18 @@ class DeployTest(unittest.TestCase):
 
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(reason, result.stderr)
+                self.assertEqual(self.loaded(), [])
+                self.assertEqual(self.files(), start)
+
+    def test_a_check_that_sudo_cannot_answer_stops_the_deploy(self):
+        """A failing sudo is no "absent": nothing changes and SonarQube is not restarted."""
+        for start in (FIRST, LATER):
+            with self.subTest(start=start):
+                self.fresh(start)
+                result = self.deploy(FAIL_SUDO="sh -c")
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Cannot check", result.stderr)
                 self.assertEqual(self.loaded(), [])
                 self.assertEqual(self.files(), start)
 
