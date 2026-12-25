@@ -936,6 +936,43 @@ class CiHandoffStorageServiceTest {
   // --- review follow-ups (#93) -------------------------------------------------------------
 
   @Test
+  void sweepsAtMostOncePerIntervalButNeverServesAnExpiredFile() throws Exception {
+    assertEquals(Duration.ofMinutes(5), CiHandoffStorageService.SWEEP_INTERVAL);
+    storage.store("project", SHA1, "a", in("x"));
+    Instant expiry = T0.plus(Duration.ofHours(48));
+    clock.set(expiry.minus(Duration.ofMinutes(1)));
+    storage.store("project", SHA256, "b", in("y")); // sweeps; "a" is still live
+    Path a = root.resolve("project/" + SHA1 + "/a");
+
+    clock.set(expiry);
+    storage.store("other", SHA1, "c", in("z"));
+
+    assertTrue(Files.exists(a), "an upload within the interval swept again");
+    assertTrue(storage.open("project", SHA1, "a").isEmpty(), "an expired file was served");
+    assertEquals(List.of(), storage.list("project", SHA1));
+    clock.set(expiry.plus(Duration.ofMinutes(4)).minusMillis(1));
+    storage.store("other", SHA1, "d", in("w"));
+    assertTrue(Files.exists(a));
+    clock.set(expiry.plus(Duration.ofMinutes(4)));
+    storage.store("other", SHA1, "e", in("v"));
+    assertFalse(Files.exists(a));
+  }
+
+  @Test
+  void aFailedSweepIsTriedAgainByTheNextUpload() throws Exception {
+    HookedStorage hooked = new HookedStorage(root, clock);
+    Files.createDirectories(root);
+    hooked.unreadable = root;
+
+    assertThrows(IOException.class, () -> hooked.store("project", SHA1, "a", in("x")));
+    assertThrows(IOException.class, () -> hooked.store("project", SHA1, "a", in("x")));
+
+    hooked.unreadable = null;
+    hooked.store("project", SHA1, "a", in("x"));
+    assertEquals(1, hooked.list("project", SHA1).size());
+  }
+
+  @Test
   void createsTheTemporaryFileWhileHoldingTheLock() throws Exception {
     HookedStorage hooked = new HookedStorage(root, clock);
 

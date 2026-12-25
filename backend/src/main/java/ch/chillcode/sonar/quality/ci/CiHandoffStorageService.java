@@ -64,6 +64,12 @@ public class CiHandoffStorageService {
   /** Most entries one sweep deletes, so an upload never waits on an unbounded cleanup. */
   static final int MAX_SWEEP_ENTRIES = 10_000;
 
+  /**
+   * Shortest time between two sweeps an upload starts, so an upload does not enumerate every
+   * sidecar each time. Expired files stay invisible meanwhile: every read checks the expiry itself.
+   */
+  static final Duration SWEEP_INTERVAL = Duration.ofMinutes(5);
+
   private static final Pattern COMMIT = Pattern.compile("[0-9a-f]{40}([0-9a-f]{24})?");
   private static final Pattern NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
   private static final Pattern PROJECT_KEY = Pattern.compile("[A-Za-z0-9_.:-]+");
@@ -82,6 +88,9 @@ public class CiHandoffStorageService {
   private final Clock clock;
   private final ObjectMapper mapper = new ObjectMapper();
   private final Object lock = new Object();
+
+  /** When an upload may sweep again; guarded by {@link #lock}. */
+  private Instant nextSweep = Instant.MIN;
 
   public CiHandoffStorageService(Configuration config) {
     this(config, Clock.systemUTC());
@@ -129,7 +138,8 @@ public class CiHandoffStorageService {
 
   /**
    * Stores {@code content} as {@code name} for the project and commit, replacing a file of the same
-   * name atomically. Sweeps expired entries first.
+   * name atomically. Sweeps expired entries first when the last sweep is {@link #SWEEP_INTERVAL}
+   * old.
    *
    * @throws HandoffRejectedException 400 for an invalid key, commit or name; 413 above a limit
    * @throws IOException when the upload stream or the disk fails; nothing partial is left behind
@@ -138,7 +148,7 @@ public class CiHandoffStorageService {
       throws HandoffRejectedException, IOException {
     Path dir = commitDir(projectKey, commit);
     checkName(name);
-    sweepExpired();
+    sweepIfDue();
     String id = UUID.randomUUID().toString();
     Path dataTmp = dir.resolve("." + name + "." + id + TMP_SUFFIX);
     Path metaTmp = dir.resolve("." + name + "." + id + META_SUFFIX + TMP_SUFFIX);
@@ -173,6 +183,21 @@ public class CiHandoffStorageService {
     } finally {
       Files.deleteIfExists(dataTmp);
       Files.deleteIfExists(metaTmp);
+    }
+  }
+
+  /**
+   * Sweeps unless the last sweep started less than {@link #SWEEP_INTERVAL} ago. A failed sweep does
+   * not count, so the next upload tries again.
+   */
+  private void sweepIfDue() throws IOException {
+    synchronized (lock) {
+      Instant start = now();
+      if (start.isBefore(nextSweep)) {
+        return;
+      }
+      sweepExpired();
+      nextSweep = start.plus(SWEEP_INTERVAL);
     }
   }
 
