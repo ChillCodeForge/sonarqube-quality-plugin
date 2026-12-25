@@ -122,9 +122,11 @@ public class MutationReportStorageService {
       this.toolRetentionDays =
           config.getInt("chillcode.mutation.toolRetentionDays").orElse(DEFAULT_TOOL_RETENTION_DAYS);
       this.maxToolsPerBranch =
-          config
-              .getInt("chillcode.mutation.maxToolsPerBranch")
-              .orElse(DEFAULT_MAX_TOOLS_PER_BRANCH);
+          atLeast(
+              config.getInt(KEY_MAX_TOOLS_PER_BRANCH).orElse(DEFAULT_MAX_TOOLS_PER_BRANCH),
+              1,
+              DEFAULT_MAX_TOOLS_PER_BRANCH,
+              KEY_MAX_TOOLS_PER_BRANCH);
       this.maxStateSize =
           config.getLong("chillcode.mutation.state.maxSize").orElse(DEFAULT_MAX_STATE_SIZE);
       this.maxStateFiles =
@@ -541,6 +543,33 @@ public class MutationReportStorageService {
    */
   static final int DEFAULT_MAX_TOOLS_PER_BRANCH = 8;
 
+  /** The setting of the tool cap, read by the web service and the measure computer alike. */
+  public static final String KEY_MAX_TOOLS_PER_BRANCH = "chillcode.mutation.maxToolsPerBranch";
+
+  /**
+   * The tool cap a setting's text means: a whole number of at least 1, otherwise (logged) the
+   * default; absent or blank is the default. 0 would make every upload 413 and every read empty.
+   */
+  public static int maxToolsPerBranchOf(String value) {
+    if (value == null || value.isBlank()) {
+      return DEFAULT_MAX_TOOLS_PER_BRANCH;
+    }
+    try {
+      return atLeast(
+          Integer.parseInt(value.trim()),
+          1,
+          DEFAULT_MAX_TOOLS_PER_BRANCH,
+          KEY_MAX_TOOLS_PER_BRANCH);
+    } catch (NumberFormatException e) {
+      LOG.warn(
+          "{}={} is no whole number, using the default {}",
+          KEY_MAX_TOOLS_PER_BRANCH,
+          value,
+          DEFAULT_MAX_TOOLS_PER_BRANCH);
+      return DEFAULT_MAX_TOOLS_PER_BRANCH;
+    }
+  }
+
   /** One lock per branch directory: the tool count check and the write happen under it. */
   private final Map<Path, Object> branchLocks = new ConcurrentHashMap<>();
 
@@ -790,7 +819,17 @@ public class MutationReportStorageService {
    * null} when there is none.
    */
   public NormalizedMutationReport loadReport(String projectKey, String branch) throws IOException {
-    List<ToolReport> reports = loadToolReports(projectKey, branch);
+    return loadReport(projectKey, branch, maxToolsPerBranch);
+  }
+
+  /**
+   * The aggregate of the branch's current tool reports, reading at most the newest {@code
+   * maxTools}, or {@code null} when there is none. For the measure computer, which reads the cap
+   * from the analysis settings.
+   */
+  public NormalizedMutationReport loadReport(String projectKey, String branch, int maxTools)
+      throws IOException {
+    List<ToolReport> reports = loadToolReports(projectKey, branch, maxTools);
     if (reports.isEmpty()) {
       return null;
     }
@@ -804,6 +843,11 @@ public class MutationReportStorageService {
    * one is skipped with a warning.
    */
   public List<ToolReport> loadToolReports(String projectKey, String branch) throws IOException {
+    return loadToolReports(projectKey, branch, maxToolsPerBranch);
+  }
+
+  private List<ToolReport> loadToolReports(String projectKey, String branch, int maxTools)
+      throws IOException {
     Path branchDir = branchDir(projectKey, branch);
     Path legacy = branchDir.resolve(FILE_NAME);
     // Only the newest maxToolsPerBranch files are ever deserialized.
@@ -818,7 +862,7 @@ public class MutationReportStorageService {
     candidates.sort(Comparator.comparing(modified::get, Comparator.reverseOrder()));
     Map<String, ToolReport> reports = new TreeMap<>();
     ToolReport legacyReport = null;
-    for (Path file : candidates.subList(0, Math.min(candidates.size(), maxToolsPerBranch))) {
+    for (Path file : candidates.subList(0, Math.min(candidates.size(), maxTools))) {
       NormalizedMutationReport report = readReport(file);
       if (report == null) {
         continue;

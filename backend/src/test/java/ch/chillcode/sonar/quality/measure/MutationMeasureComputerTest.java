@@ -3,6 +3,7 @@ package ch.chillcode.sonar.quality.measure;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.RETURNS_SELF;
@@ -38,7 +39,7 @@ class MutationMeasureComputerTest {
     when(context.getMeasure(anyString())).thenReturn(null); // deep stubs would invent one
     NormalizedMutationReport report = new NormalizedMutationReport();
     report.setSummary(new NormalizedMutationReport.MutationSummary());
-    when(storage.loadReport("my-project", "feature-x")).thenReturn(report);
+    when(storage.loadReport("my-project", "feature-x", 8)).thenReturn(report);
   }
 
   private void analysedBranch(String branch) {
@@ -68,7 +69,7 @@ class MutationMeasureComputerTest {
 
     computer.compute(context);
 
-    verify(storage).loadReport("my-project", "other");
+    verify(storage).loadReport("my-project", "other", 8);
     assertEquals(0, addMeasureCalls());
   }
 
@@ -77,7 +78,7 @@ class MutationMeasureComputerTest {
   void anAnalysisWithoutReportBranchGetsNoMeasures() throws IOException {
     computer.compute(context);
 
-    verify(storage, never()).loadReport(anyString(), anyString());
+    verify(storage, never()).loadReport(anyString(), anyString(), anyInt());
     assertEquals(0, addMeasureCalls());
   }
 
@@ -107,7 +108,7 @@ class MutationMeasureComputerTest {
     computer.compute(context);
 
     assertEquals(0, addMeasureCalls());
-    verify(storage, never()).loadReport(anyString(), anyString());
+    verify(storage, never()).loadReport(anyString(), anyString(), anyInt());
   }
 
   @Test
@@ -142,7 +143,7 @@ class MutationMeasureComputerTest {
     report.setSummary(new NormalizedMutationReport.MutationSummary());
     report.setTool("pitest");
     report.setLanguage("java");
-    when(storage.loadReport("my-project", "feature-x")).thenReturn(report);
+    when(storage.loadReport("my-project", "feature-x", 8)).thenReturn(report);
     analysedBranch("feature-x");
 
     computer.compute(context);
@@ -156,7 +157,7 @@ class MutationMeasureComputerTest {
   // the Compute Engine task that processes the whole analysis.
   @Test
   void anUnreadableStoredReportPublishesNothingAndDoesNotFail() throws IOException {
-    when(storage.loadReport("my-project", "broken")).thenThrow(new IOException("corrupt gzip"));
+    when(storage.loadReport("my-project", "broken", 8)).thenThrow(new IOException("corrupt gzip"));
     analysedBranch("broken");
 
     assertDoesNotThrow(() -> computer.compute(context));

@@ -26,6 +26,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.sonar.api.config.Configuration;
 
 /** Review 836 on PR #95: tool cap, legacy replacement by explicit tools, case, test gaps. */
@@ -215,6 +217,100 @@ class MutationToolLimitsTest {
     assertThrows(
         MutationReportStorageService.ToolLimitException.class,
         () -> storage.storeReport(third, "c"));
+  }
+
+  // ---- #96: invalid caps, lowered caps and the remaining cap-counting gaps ----
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, -1})
+  void anInvalidCapFallsBackToTheDefault(int cap, @TempDir Path root) throws IOException {
+    MutationReportStorageService storage = new MutationReportStorageService(config(root, cap));
+    for (int i = 1; i <= 8; i++) {
+      storage.storeReport(parsed(STRYKER, "proj", "main"), "t" + i);
+    }
+    NormalizedMutationReport ninth = parsed(STRYKER, "proj", "main");
+
+    assertThrows(
+        MutationReportStorageService.ToolLimitException.class,
+        () -> storage.storeReport(ninth, "t9"));
+    assertEquals(8, tools(storage, "main").size());
+  }
+
+  @Test
+  void readsTheCapFromASettingsText() {
+    assertEquals(3, MutationReportStorageService.maxToolsPerBranchOf("3"));
+    assertEquals(3, MutationReportStorageService.maxToolsPerBranchOf(" 3 "));
+    assertEquals(1, MutationReportStorageService.maxToolsPerBranchOf("1"));
+    for (String invalid : new String[] {null, "", " ", "0", "-2", "eight", "9999999999"}) {
+      assertEquals(8, MutationReportStorageService.maxToolsPerBranchOf(invalid), invalid);
+    }
+  }
+
+  @Test
+  void aReplacementIsAllowedAfterAnAdminLoweredTheCap(@TempDir Path root) throws IOException {
+    MutationReportStorageService wide = storage(root);
+    for (int i = 1; i <= 3; i++) {
+      wide.storeReport(parsed(STRYKER, "proj", "main"), "t" + i);
+    }
+    MutationReportStorageService narrow = new MutationReportStorageService(config(root, 2));
+
+    narrow.storeReport(parsed(PIT, "proj", "main"), "t1");
+
+    NormalizedMutationReport fourth = parsed(STRYKER, "proj", "main");
+    assertThrows(
+        MutationReportStorageService.ToolLimitException.class,
+        () -> narrow.storeReport(fourth, "t4"));
+    assertEquals(3, tools(wide, "main").size());
+  }
+
+  @Test
+  void anExplicitNameAtTheCapReplacesALegacyReportOfItsDerivedKind(@TempDir Path root)
+      throws IOException {
+    MutationReportStorageService storage = storage(root);
+    Path legacy = writeLegacy(root, "main"); // a Stryker report: stryker-typescript
+    for (int i = 1; i <= 7; i++) {
+      storage.storeReport(parsed(PIT, "proj", "main"), "t" + i);
+    }
+
+    storage.storeReport(parsed(STRYKER, "proj", "main"), "frontend");
+
+    assertFalse(Files.exists(legacy));
+    assertEquals(8, tools(storage, "main").size());
+  }
+
+  @Test
+  void anExplicitNameAtTheCapReplacesALegacyReportOfItsOwnName(@TempDir Path root)
+      throws IOException {
+    MutationReportStorageService storage = storage(root);
+    Path legacy = writeLegacy(root, "main"); // a Stryker report: stryker-typescript
+    for (int i = 1; i <= 7; i++) {
+      storage.storeReport(parsed(PIT, "proj", "main"), "t" + i);
+    }
+
+    storage.storeReport(parsed(PIT, "proj", "main"), "stryker-typescript");
+
+    assertFalse(Files.exists(legacy));
+    assertEquals(8, tools(storage, "main").size());
+  }
+
+  @Test
+  void aSymlinkedLegacyReportTakesNoSlot(@TempDir Path root, @TempDir Path outside)
+      throws IOException {
+    MutationReportStorageService storage = storage(root);
+    for (int i = 1; i <= 7; i++) {
+      storage.storeReport(parsed(PIT, "proj", "main"), "t" + i);
+    }
+    Path foreign = outside.resolve("current.json.gz");
+    try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(foreign))) {
+      MAPPER.writeValue(out, parsed(STRYKER, "proj", "main"));
+    }
+    Path link = root.resolve("@mutation-reports/proj/main/current.json.gz");
+    Files.createSymbolicLink(link, foreign);
+
+    storage.storeReport(parsed(PIT, "proj", "main"), "t8");
+
+    assertEquals(8, tools(storage, "main").size());
+    assertTrue(Files.isSymbolicLink(link));
   }
 
   /**

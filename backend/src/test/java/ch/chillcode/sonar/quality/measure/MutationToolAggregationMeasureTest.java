@@ -20,10 +20,13 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.Optional;
 import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.sonar.api.ce.measure.Component;
 import org.sonar.api.ce.measure.Measure;
 import org.sonar.api.ce.measure.MeasureComputer.MeasureComputerContext;
@@ -98,6 +101,30 @@ class MutationToolAggregationMeasureTest {
     verify(context).addMeasure(MutationMetrics.MUTATION_NO_COVERAGE.getKey(), 1);
     verify(context).addMeasure(MutationMetrics.MUTATION_TOOL.getKey(), "pitest, stryker");
     verify(context).addMeasure(MutationMetrics.MUTATION_LANGUAGE.getKey(), "java, typescript");
+  }
+
+  /** #96: the measures read with the cap the setting names, not always the default of 8. */
+  @ParameterizedTest
+  @CsvSource(
+      nullValues = "null",
+      value = {"1, 4", "2, 7", "0, 7", "-3, 7", "many, 7", "null, 7", "' ', 7"})
+  void readsTheToolCapFromTheAnalysisSettings(String setting, int total, @TempDir Path root)
+      throws IOException {
+    Configuration config = mock(Configuration.class);
+    when(config.get("chillcode.mutation.storage")).thenReturn(Optional.of(root.toString()));
+    MutationReportStorageService storage = new MutationReportStorageService(config);
+    upload(storage, STRYKER);
+    upload(storage, PIT);
+    Files.setLastModifiedTime(
+        root.resolve("@mutation-reports/my-project/main/tools/stryker-typescript.json.gz"),
+        FileTime.fromMillis(System.currentTimeMillis() - 60_000));
+    MeasureComputerContext context = analysisOf("my-project");
+    when(context.getSettings().getString("chillcode.mutation.maxToolsPerBranch"))
+        .thenReturn(setting);
+
+    new MutationMeasureComputer(storage).compute(context);
+
+    verify(context).addMeasure(MutationMetrics.MUTATION_TOTAL.getKey(), total);
   }
 
   private static MeasureComputerContext analysisOf(String projectKey) {

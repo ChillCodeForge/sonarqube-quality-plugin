@@ -72,7 +72,13 @@ public class MutationMeasureComputer implements MeasureComputer {
     }
     String branch = branchMeasure.getStringValue();
     try {
-      NormalizedMutationReport report = storageService.loadReport(projectKey, branch);
+      // The cap of the web service's setting, as the Compute Engine sees it for this analysis.
+      int maxTools =
+          MutationReportStorageService.maxToolsPerBranchOf(
+              context
+                  .getSettings()
+                  .getString(MutationReportStorageService.KEY_MAX_TOOLS_PER_BRANCH));
+      NormalizedMutationReport report = storageService.loadReport(projectKey, branch, maxTools);
       if (report == null) {
         LOG.info("No stored mutation report for {} on {}, skipping", projectKey, branch);
         return;
