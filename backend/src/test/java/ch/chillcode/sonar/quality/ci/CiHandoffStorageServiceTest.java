@@ -933,6 +933,55 @@ class CiHandoffStorageServiceTest {
     assertEquals(List.of(), temporaryFiles());
   }
 
+  // --- review follow-ups (#93) -------------------------------------------------------------
+
+  @Test
+  void createsTheTemporaryFileWhileHoldingTheLock() throws Exception {
+    HookedStorage hooked = new HookedStorage(root, clock);
+
+    hooked.store("project", SHA1, "a", in("x"));
+
+    assertEquals(List.of(true), hooked.temporaryFileUnderLock);
+    assertFalse(hooked.holdsLock(), "the lock is released after the upload");
+  }
+
+  @Test
+  void neverReadsASidecarThatIsASymlink() throws Exception {
+    Path forged = temp.resolve("outside-meta").resolve("forged.meta");
+    Files.createDirectories(forged.getParent());
+    String sidecar = "{\"sha256\":\"forged\",\"size\":1,\"uploadedAt\":" + T0.toEpochMilli() + "}";
+    Files.writeString(forged, sidecar);
+    Path dir = root.resolve("project").resolve(SHA1);
+    Files.createDirectories(dir);
+    Files.writeString(dir.resolve("a"), "x");
+    Files.createSymbolicLink(dir.resolve(".a.meta"), forged);
+
+    assertTrue(storage.open("project", SHA1, "a").isEmpty(), "download followed a linked sidecar");
+    assertEquals(List.of(), storage.list("project", SHA1));
+    storage.sweepExpired();
+    assertEquals(sidecar, Files.readString(forged));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"p1/" + SHA1, "p1"})
+  void aDirectoryThatCannotBeRemovedConsumesSweepBudget(String undeletable) throws Exception {
+    HookedStorage hooked = new HookedStorage(root, clock);
+    hooked.store("p1", SHA1, "a", in("x"));
+    hooked.store("p2", SHA1, "a", in("x"));
+    clock.set(T0.plus(Duration.ofDays(3)));
+    hooked.undeletable = root.resolve(undeletable);
+
+    assertEquals(2, hooked.sweepExpired(2));
+
+    assertFalse(Files.exists(root.resolve("p1/" + SHA1 + "/a")));
+    assertTrue(
+        Files.exists(root.resolve("p2/" + SHA1 + "/a")),
+        "the failed removal spent the rest of the budget");
+    hooked.undeletable = null;
+    assertEquals(1, hooked.sweepExpired(2));
+    assertEquals(List.of(), listRecursively(root));
+  }
+
   static void joinQuietly(Thread thread) {
     try {
       thread.join(10_000);
@@ -976,6 +1025,8 @@ class CiHandoffStorageServiceTest {
   /** Storage with seams for directory listing failures and a hook after directory creation. */
   static final class HookedStorage extends CiHandoffStorageService {
     Path unreadable;
+    Path undeletable;
+    final List<Boolean> temporaryFileUnderLock = new java.util.ArrayList<>();
     Runnable afterDirectories = () -> {};
     Runnable afterPrepare = () -> {};
     boolean trustEveryEntry;
@@ -991,6 +1042,20 @@ class CiHandoffStorageServiceTest {
         throw new java.nio.file.AccessDeniedException(dir.toString());
       }
       return super.children(dir);
+    }
+
+    @Override
+    void deleteDirectory(Path dir) throws IOException {
+      if (dir.equals(undeletable)) {
+        throw new java.nio.file.AccessDeniedException(dir.toString());
+      }
+      super.deleteDirectory(dir);
+    }
+
+    @Override
+    void createTemporaryFile(Path dataTmp) throws IOException {
+      temporaryFileUnderLock.add(holdsLock());
+      super.createTemporaryFile(dataTmp);
     }
 
     @Override

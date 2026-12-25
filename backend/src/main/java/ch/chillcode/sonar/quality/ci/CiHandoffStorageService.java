@@ -186,8 +186,18 @@ public class CiHandoffStorageService {
     synchronized (lock) {
       checkFileCount(usage(dir, name));
       createDirectories(dir);
-      Files.createFile(dataTmp);
+      createTemporaryFile(dataTmp);
     }
+  }
+
+  /** Creates the empty temporary file of an upload; called by {@link #prepareUpload} only. */
+  void createTemporaryFile(Path dataTmp) throws IOException {
+    Files.createFile(dataTmp);
+  }
+
+  /** Whether the calling thread holds the storage lock. Package-private for lock tests. */
+  boolean holdsLock() {
+    return Thread.holdsLock(lock);
   }
 
   /** The stored, unexpired file, or empty. The caller closes the returned download. */
@@ -219,9 +229,12 @@ public class CiHandoffStorageService {
   }
 
   /**
-   * Deletes expired entries below the root, at most {@link #MAX_SWEEP_ENTRIES}. A root that cannot
-   * be read fails the sweep, and with it the upload, instead of growing unnoticed; an unreadable
-   * project or commit directory is logged and skipped.
+   * Deletes expired entries below the root, at most {@link #MAX_SWEEP_ENTRIES} units of work: one
+   * per deleted entry and one per directory that could not be removed. A root that cannot be read
+   * fails the sweep, and with it the upload, instead of growing unnoticed; an unreadable project or
+   * commit directory is logged and skipped.
+   *
+   * @return the units of work spent
    */
   public int sweepExpired() throws IOException {
     return sweepExpired(MAX_SWEEP_ENTRIES);
@@ -231,44 +244,43 @@ public class CiHandoffStorageService {
     if (!Files.isDirectory(root)) {
       return 0;
     }
-    int deleted = 0;
+    int used = 0;
     synchronized (lock) {
       for (Path project : children(root)) {
-        if (deleted >= limit) {
+        if (used >= limit) {
           break;
         }
         if (Files.isDirectory(project, NOFOLLOW)) {
           try {
-            deleted += sweepProject(project, limit - deleted);
+            used += sweepProject(project, limit - used);
           } catch (IOException e) {
             skipped(project, e);
           }
         }
       }
     }
-    if (deleted > 0) {
-      LOG.debug("CI handoff sweep deleted {} expired entries", deleted);
+    if (used > 0) {
+      LOG.debug("CI handoff sweep spent {} of {} units", used, limit);
     }
-    return deleted;
+    return used;
   }
 
   private int sweepProject(Path project, int budget) throws IOException {
-    int deleted = 0;
+    int used = 0;
     for (Path commit : children(project)) {
-      if (deleted >= budget) {
+      if (used >= budget) {
         break;
       }
       if (Files.isDirectory(commit, NOFOLLOW)) {
         try {
-          deleted += sweepCommit(commit, budget - deleted);
-          deleteIfEmpty(commit);
+          used += sweepCommit(commit, budget - used);
+          used += deleteIfEmpty(commit);
         } catch (IOException e) {
           skipped(commit, e);
         }
       }
     }
-    deleteIfEmpty(project);
-    return deleted;
+    return used + deleteIfEmpty(project);
   }
 
   /** Only an unreadable root fails the sweep; an unreadable subtree is logged and left alone. */
@@ -328,12 +340,28 @@ public class CiHandoffStorageService {
     return !modified.plus(ttl).isAfter(now());
   }
 
-  private static void deleteIfEmpty(Path dir) throws IOException {
+  /**
+   * Removes a directory the sweep emptied. One that still holds live entries stays; one that cannot
+   * be removed is logged and costs one unit of the sweep budget, so undeletable directories cannot
+   * make a sweep unbounded.
+   *
+   * @return the units of the sweep budget spent: 1 for a failed removal, else 0
+   */
+  private int deleteIfEmpty(Path dir) {
     try {
-      Files.deleteIfExists(dir);
+      deleteDirectory(dir);
+      return 0;
     } catch (DirectoryNotEmptyException e) {
-      // Still holds live entries.
+      return 0; // still holds live entries
+    } catch (IOException e) {
+      skipped(dir, e);
+      return 1;
     }
+  }
+
+  /** Removes an empty directory. Package-private as a seam for removal failures. */
+  void deleteDirectory(Path dir) throws IOException {
+    Files.deleteIfExists(dir);
   }
 
   /** The entries of a directory, sorted. Package-private as a seam for listing failures. */
