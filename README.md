@@ -50,7 +50,7 @@ The artifact is `backend/target/sonarqube-quality-plugin-1.2.0.jar`.
 Replacing a SonarQube plugin JAR requires a SonarQube restart or stack redeployment. Plan a maintenance window: SonarQube is unavailable while it starts and loads the plugin.
 
 1. Build the frontend and JAR as above.
-2. Copy exactly one version of the plugin JAR into SonarQube's plugin directory. The ChillCode Swarm deployment uses `/mnt/docker/volume/sonarqube/plugins/`, mounted at `/opt/sonarqube/extensions/plugins/`.
+2. Copy exactly one version of the plugin JAR into SonarQube's plugin directory, as `sonarqube-quality-plugin.jar`: two JARs of one plugin stop SonarQube from starting. The ChillCode Swarm deployment uses `/mnt/docker/volume/sonarqube/plugins/`, mounted at `/opt/sonarqube/extensions/plugins/`.
 3. Ensure the persistent report directory exists and is writable by the SonarQube container user. The ChillCode deployment uses `/mnt/docker/volume/sonarqube/mutation-reports/`, mounted at `/opt/sonarqube/mutation-reports/`.
 4. Redeploy or restart SonarQube through the configured `homelab-docker-compose/sonarqube/docker-compose.yaml` stack.
 5. Verify the startup log reports the plugin loading, then open the project Quality Dashboard and Mutation Testing pages.
@@ -64,7 +64,9 @@ The pipeline step `release-deploy-plugin` runs `.ci/deploy.sh`. It works on two 
 - `infra-swarm` (`192.168.178.30`) runs SonarQube and holds its plugin directory, whose files stay owned by `ansible:ansible`. `.ci/deploy-remote.sh` does the file steps there. Drone secret: `sonarqube_plugin_deploy_key`.
 - `core-swarm` (`192.168.178.32`) is the Swarm manager and takes the service commands. Drone secret: `sonarqube_swarm_deploy_key`. The step sends three fixed commands for `sonarqube_sonarqube-app` (`docker service ps`, one `inspect` of the update state and `update --force`), so the key can be limited to them with `restrict` and a forced command; change that list with the script. The account needs passwordless `sudo docker` there.
 
-The script saves the previous JAR as `*.previous`, installs the new one, forces a service update, waits for `status: UP` and checks the installed JAR's SHA-256 against the build artifact. If any of that fails, it puts the previous JAR back and restarts SonarQube again; after success it deletes the backup. If the pipeline container itself is killed in between, nothing restores the JAR: the backup is then still next to it.
+The JAR is installed under the stable name `sonarqube-quality-plugin.jar`. Deploys up to plugin 1.2.0 used the fixed name `sonarqube-quality-plugin-1.0.0-SNAPSHOT.jar`; the first deploy of 1.3.0 renames that file with one atomic rename before it installs the new JAR, so the directory holds exactly one JAR of the plugin at every moment, and a failed deploy renames it back. A deploy refuses to start, and changes nothing, when it finds both names, no JAR at all, or a backup under the name not in use: that is left from a manual change or an interrupted deploy and needs a look by hand.
+
+The script saves the previous JAR as `*.previous` under its current name, installs the new one, forces a service update, waits for `status: UP` and checks the installed JAR's SHA-256 against the build artifact. If any of that fails, it puts the previous JAR back and restarts SonarQube again; after success it deletes the backup. If the pipeline container itself is killed in between, nothing restores the JAR: the backup is then still next to it.
 
 The plugin must be installed once by hand. It needs no secret of its own: the step neither reads nor changes the service's secrets, so a service that still mounts the former upload token (`chillcode_mutation_upload_token`) deploys just like one that does not. Removing that unused Swarm secret, and the Drone repository secret `mutation_upload_token`, is a separate infrastructure step.
 
