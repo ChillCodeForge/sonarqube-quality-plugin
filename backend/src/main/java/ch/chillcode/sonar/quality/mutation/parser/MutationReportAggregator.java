@@ -74,8 +74,9 @@ public final class MutationReportAggregator {
 
   /**
    * One file row per path: a file two tools both report gets their mutants together and metrics
-   * recomputed over them, so the UI never shows (or keys) the same path twice. The input files stay
-   * unchanged.
+   * recomputed over them, so the UI never shows (or keys) the same path twice. Its language is the
+   * alphabetically first one the tools give it, whatever order the reports come in. The input files
+   * stay unchanged.
    */
   private static MutationFile merged(List<MutationFile> samePath) {
     if (samePath.size() == 1) {
@@ -87,7 +88,12 @@ public final class MutationReportAggregator {
     }
     MutationFile file = new MutationFile();
     file.setPath(samePath.get(0).getPath());
-    file.setLanguage(samePath.get(0).getLanguage());
+    file.setLanguage(
+        samePath.stream()
+            .map(MutationFile::getLanguage)
+            .filter(language -> language != null && !language.isEmpty())
+            .min(Comparator.naturalOrder())
+            .orElse(null));
     file.setMutants(fileMutants);
     file.setMetrics(ReportAssembler.metricsOf(fileMutants));
     return file;
