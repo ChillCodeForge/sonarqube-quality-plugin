@@ -196,6 +196,23 @@ class MutationToolWebServiceTest {
     assertTrue(read("badge").body().contains("57.1%"));
   }
 
+  /** #100: an upload of a PIT run without mutations replaces the earlier PIT report. */
+  @Test
+  void anEmptyPitRunLeavesNoStalePitReport() throws Exception {
+    upload(PIT, null);
+    upload(STRYKER, null);
+
+    RecordingResponse response = upload("<mutations></mutations>", null);
+
+    assertEquals("pitest-java", json(response).path("tool").asText());
+    assertEquals(
+        java.util.List.of("pitest-java", "stryker-typescript"),
+        storage.loadToolReports("proj", "main").stream()
+            .map(MutationReportStorageService.ToolReport::tool)
+            .toList());
+    assertEquals(3, storage.loadReport("proj", "main").getSummary().getTotal());
+  }
+
   @Test
   void anExplicitToolNamesTheStoredReport() throws Exception {
     RecordingResponse response = upload(STRYKER, "frontend");

@@ -522,6 +522,9 @@ public class MutationReportStorageService {
   /** The tool name of a report that names no usable tool. */
   static final String UNKNOWN_TOOL = "unknown";
 
+  /** The tool name of every PIT report (see {@code MutationReportParser}). */
+  private static final String PITEST = "pitest";
+
   /** Per-tool reports of a branch: {@code <root>/<project>/<branch>/tools/<tool>.json.gz}. */
   static final String TOOLS_DIR = "tools";
 
@@ -594,7 +597,9 @@ public class MutationReportStorageService {
    * for a mutmut report converted to Stryker JSON), lower case, with characters outside the name
    * alphabet turned into {@code _}. So two tools of one repository, or one tool over two languages,
    * get their own report without any client change. Without a usable tool name it is {@code
-   * unknown}; a language list that would make the name too long is left out.
+   * unknown}; a language list that would make the name too long is left out. A PIT report without
+   * files (a run with no mutation) takes the report's language, {@code pitest-java}, like PIT's
+   * other runs.
    */
   public static String toolKeyOf(NormalizedMutationReport report) {
     String tool = normalized(report.getTool());
@@ -605,13 +610,23 @@ public class MutationReportStorageService {
     for (NormalizedMutationReport.MutationFile file :
         Objects.requireNonNullElse(
             report.getFiles(), List.<NormalizedMutationReport.MutationFile>of())) {
-      String language = normalized(file.getLanguage());
-      if (!language.isEmpty() && !UNKNOWN_TOOL.equals(language)) {
-        languages.add(language);
-      }
+      addLanguage(languages, file.getLanguage());
+    }
+    if (languages.isEmpty() && PITEST.equals(tool)) {
+      // A PIT run without mutations has no file. Every file of a PIT report has the report's
+      // language (Java), so the empty run keeps the name of the runs before it and replaces
+      // their report instead of leaving it beside an empty "pitest" to be aggregated stale.
+      addLanguage(languages, report.getLanguage());
     }
     String key = languages.isEmpty() ? tool : tool + "-" + String.join(".", languages);
     return isValidTool(key) ? key : tool;
+  }
+
+  private static void addLanguage(Set<String> languages, String name) {
+    String language = normalized(name);
+    if (!language.isEmpty() && !UNKNOWN_TOOL.equals(language)) {
+      languages.add(language);
+    }
   }
 
   private static String normalized(String name) {
