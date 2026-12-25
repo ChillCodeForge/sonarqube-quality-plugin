@@ -43,7 +43,7 @@ cd ../backend
 mvn clean verify package
 ```
 
-The artifact is `backend/target/sonarqube-quality-plugin-1.2.0.jar`.
+The artifact is `backend/target/sonarqube-quality-plugin-1.3.0.jar`.
 
 ## Install or upgrade
 

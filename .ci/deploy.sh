@@ -5,7 +5,7 @@
 # the JAR was replaced, the previous one is put back and SonarQube restarted.
 set -eu
 
-artifact="backend/target/sonarqube-quality-plugin-1.2.0.jar"
+artifact="backend/target/sonarqube-quality-plugin-1.3.0.jar"
 plugin_host="omarchy@192.168.178.30"
 swarm_host="omarchy@192.168.178.32"
 service="sonarqube_sonarqube-app"
