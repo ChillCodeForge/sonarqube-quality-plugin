@@ -43,32 +43,32 @@ cd ../backend
 mvn clean verify package
 ```
 
-The artifact is `backend/target/sonarqube-quality-plugin-1.2.0.jar`.
+The artifact is `backend/target/sonarqube-quality-plugin-1.3.0.jar`.
 
 ## Install or upgrade
 
 Replacing a SonarQube plugin JAR requires a SonarQube restart or stack redeployment. Plan a maintenance window: SonarQube is unavailable while it starts and loads the plugin.
 
 1. Build the frontend and JAR as above.
-2. Copy exactly one version of the plugin JAR into SonarQube's plugin directory. The ChillCode Swarm deployment uses `/mnt/docker/volume/sonarqube/plugins/`, mounted at `/opt/sonarqube/extensions/plugins/`.
+2. Copy exactly one version of the plugin JAR into SonarQube's plugin directory, as `sonarqube-quality-plugin.jar`: two JARs of one plugin stop SonarQube from starting. The ChillCode Swarm deployment uses `/mnt/docker/volume/sonarqube/plugins/`, mounted at `/opt/sonarqube/extensions/plugins/`.
 3. Ensure the persistent report directory exists and is writable by the SonarQube container user. The ChillCode deployment uses `/mnt/docker/volume/sonarqube/mutation-reports/`, mounted at `/opt/sonarqube/mutation-reports/`.
 4. Redeploy or restart SonarQube through the configured `homelab-docker-compose/sonarqube/docker-compose.yaml` stack.
 5. Verify the startup log reports the plugin loading, then open the project Quality Dashboard and Mutation Testing pages.
 
 The runtime storage default is `/opt/sonarqube/mutation-reports`. Reports are stored under the `projectKey` and `branch` submitted with the upload request; those request parameters override report metadata.
 
-The upload token is read once at startup from exactly `/run/secrets/chillcode_mutation_upload_token`. Outside Docker Swarm, write the token to that path, readable by the SonarQube user, before starting SonarQube; `/run` is usually cleared on reboot, so recreate it at boot (for example with a `systemd-tmpfiles` rule). Without it, upload and delete answer 503.
-
 ### Deployment from Drone
 
 The pipeline step `release-deploy-plugin` runs `.ci/deploy.sh`. It works on two hosts, both as the SSH user `omarchy`:
 
 - `infra-swarm` (`192.168.178.30`) runs SonarQube and holds its plugin directory, whose files stay owned by `ansible:ansible`. `.ci/deploy-remote.sh` does the file steps there. Drone secret: `sonarqube_plugin_deploy_key`.
-- `core-swarm` (`192.168.178.32`) is the Swarm manager and takes the service commands. Drone secret: `sonarqube_swarm_deploy_key`. The step sends four fixed commands for `sonarqube_sonarqube-app` (`docker service ps`, two `inspect`s and `update --force`), so the key can be limited to them with `restrict` and a forced command; change that list with the script. The account needs passwordless `sudo docker` there.
+- `core-swarm` (`192.168.178.32`) is the Swarm manager and takes the service commands. Drone secret: `sonarqube_swarm_deploy_key`. The step sends three fixed commands for `sonarqube_sonarqube-app` (`docker service ps`, one `inspect` of the update state and `update --force`), so the key can be limited to them with `restrict` and a forced command; change that list with the script. The account needs passwordless `sudo docker` there.
 
-The script saves the previous JAR as `*.previous`, installs the new one, forces a service update, waits for `status: UP` and checks the installed JAR's SHA-256 against the build artifact. If any of that fails, it puts the previous JAR back and restarts SonarQube again; after success it deletes the backup. If the pipeline container itself is killed in between, nothing restores the JAR: the backup is then still next to it.
+The JAR is installed under the stable name `sonarqube-quality-plugin.jar`. Deploys up to plugin 1.2.0 used the fixed name `sonarqube-quality-plugin-1.0.0-SNAPSHOT.jar`; the first deploy of 1.3.0 renames that file with one atomic rename before it installs the new JAR, so the directory holds exactly one JAR of the plugin at every moment, and a failed deploy renames it back. A deploy refuses to start, and changes nothing, when it finds both names, no JAR at all, or a backup under the name not in use: that is left from a manual change or an interrupted deploy and needs a look by hand. The deploy user cannot traverse the plugin directory, so every look into it, existence checks included, runs through `sudo -n`; a check that sudo cannot answer stops the deploy before anything changes.
 
-The service must already mount the upload token at `/run/secrets/chillcode_mutation_upload_token`, and the plugin must be installed once by hand. The step checks the token first and stops before changing anything if it is missing.
+The script saves the previous JAR as `*.previous` under its current name, installs the new one, forces a service update, waits for `status: UP` and checks the installed JAR's SHA-256 against the build artifact. If any of that fails, it puts the previous JAR back and restarts SonarQube again; after success it deletes the backup. If the pipeline container itself is killed in between, nothing restores the JAR: the backup is then still next to it.
+
+The plugin must be installed once by hand. It needs no secret of its own: the step neither reads nor changes the service's secrets, so a service that still mounts the former upload token (`chillcode_mutation_upload_token`) deploys just like one that does not. Removing that unused Swarm secret, and the Drone repository secret `mutation_upload_token`, is a separate infrastructure step.
 
 ### Configuration
 
@@ -79,23 +79,24 @@ Set these in `conf/sonar.properties`:
 | `chillcode.mutation.storage` | `/opt/sonarqube/mutation-reports` | Where the upload API stores reports. The measure computer always reads the default path, so moving it stops measures being published. |
 | `chillcode.mutation.maxReportSize` | `52428800` (50 MB) | Largest decompressed upload, in bytes. |
 | `chillcode.mutation.retention.prDays` | `14` | Read, but nothing runs the pull-request report cleanup yet, so it has no effect. |
-| `chillcode.mutation.maxToolsPerBranch` | `8` | Most tool reports one branch may hold (stale ones and a legacy report included). An upload under a new tool name beyond it answers 413 and stores nothing; replacing an existing tool is always allowed. Reads load at most this many reports, the newest first. |
+| `chillcode.mutation.maxToolsPerBranch` | `8` | Most tool reports one branch may hold (stale ones and a legacy report included). An upload under a new tool name beyond it answers 413 and stores nothing; replacing an existing tool is always allowed, also after the value was lowered below the stored count. Reads load at most this many reports, the newest first; the measures of an analysis read the same setting. A value below 1 falls back to the default (logged). |
 | `chillcode.mutation.toolRetentionDays` | `14` | How many days a tool's report may be older than the branch's newest tool report and still count in the aggregate (see "Reports per tool"). |
 | `chillcode.mutation.state.maxSize` | `67108864` (64 MiB) | Largest raw mutation-state file `state_upload` accepts, in bytes. Larger uploads answer 413 and keep the stored file. |
+| `chillcode.mutation.state.maxFilesPerProject` | `128` | Most state files one project may hold, over all branches and names. A `state_upload` under a new (branch, name) beyond it answers 413 and stores nothing; replacing an existing file never fails on this limit. A value below 1 falls back to the default (logged). |
+| `chillcode.mutation.state.maxBytesPerProject` | `1073741824` (1 GiB) | Most state bytes one project may hold, over all branches and names. A `state_upload` that would exceed it answers 413 and keeps the stored file; a replacement counts with its new size minus the old one. A value below 1 falls back to the default (logged). |
+| `chillcode.mutation.state.idleDays` | `60` | A state file neither uploaded nor downloaded for this many days (or longer) is removed by the next `state_upload` of the same project. `0` disables the removal; a negative value falls back to the default (logged). |
 | `chillcode.ci.handoff.storage` | `/opt/sonarqube/mutation-reports/@ci-handoff` | Root of the CI handoff files. The default sits on the mutation volume; `@` never occurs in a mutation project directory, so the two cannot collide. |
 | `chillcode.ci.handoff.maxFileSize` | `33554432` (32 MiB) | Largest handoff file, in bytes. Larger uploads are cut off while streaming and answered 413. |
 | `chillcode.ci.handoff.maxFilesPerCommit` | `50` | Most live files per project and commit; one more is answered 413. Replacing a file needs no free slot. |
 | `chillcode.ci.handoff.maxBytesPerCommit` | `268435456` (256 MiB) | Most live bytes per project and commit; an upload that would pass it is answered 413. |
-| `chillcode.ci.handoff.ttlHours` | `48` | Hours a handoff file lives. Expired files are invisible at once and deleted by the sweep that runs on every upload. |
+| `chillcode.ci.handoff.ttlHours` | `48` | Hours a handoff file lives. Expired files are invisible at once; an upload deletes them with a sweep, at most once every 5 minutes. |
 
 ## CI upload
 
-The upload API expects a gzip-compressed report in a multipart form field named `report` and a `MUTATION_UPLOAD_TOKEN` bearer credential. Production reads that token from the Docker Swarm secret mounted at `/run/secrets/chillcode_mutation_upload_token`; inject the same value into CI as the `MUTATION_UPLOAD_TOKEN` secret. It is distinct from an optional `SONAR_TOKEN`, which is used only when the helper also runs SonarScanner. Never pass either token on a command line or commit it: the examples below hand the header to curl on stdin (`-H @-`), because any local user can read a command line from the process list.
-
-The Swarm secret is immutable. Rotate it by creating a new secret name, updating the SonarQube service with `--secret-rm` and `--secret-add` targeting `chillcode_mutation_upload_token`, verifying the rollout and authenticated upload, then deleting the old secret. Update the Drone `mutation_upload_token` secret before that controlled rotation; the normal deploy deliberately refuses an empty value and never overwrites an existing Swarm secret.
+The upload API expects a gzip-compressed report in a multipart form field named `report` and a SonarQube token as bearer credential: the CI job's `SONAR_TOKEN`, the token its analysis already uses. `upload` and `delete` require SonarQube's "Execute Analysis" permission on the named project, checked as for the mutation state (see "Authorization" there) before the plugin reads anything of the request body: an anonymous caller gets 401, a caller without the permission on that project, or for a project SonarQube does not know, 403, and nothing is stored or deleted. There is no dedicated upload token any more; the former `MUTATION_UPLOAD_TOKEN` is refused like any other value SonarQube does not accept. Never pass the token on a command line or commit it: the examples below hand the header to curl on stdin (`-H @-`), because any local user can read a command line from the process list.
 
 ```bash
-printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --silent --show-error -X POST \
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
   -H @- \
   -F "report=@report.json.gz;type=application/gzip" \
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
@@ -121,7 +122,7 @@ When the scanner runs in the same job that produced the report, `sonar.chillcode
 
 ```bash
 gzip -c reports/mutation/mutation.json > /tmp/stryker-mutation.json.gz
-printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --silent --show-error -X POST \
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
   -H @- \
   -F "report=@/tmp/stryker-mutation.json.gz;type=application/gzip" \
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
@@ -131,7 +132,7 @@ printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --sil
 
 ```bash
 gzip -c target/pit-reports/mutations.xml > /tmp/pitest-mutations.xml.gz
-printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --silent --show-error -X POST \
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
   -H @- \
   -F "report=@/tmp/pitest-mutations.xml.gz;type=application/gzip" \
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
@@ -141,7 +142,7 @@ printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --sil
 
 ```bash
 gzip -c mutants.out/outcomes.json > /tmp/cargo-mutants-outcomes.json.gz
-printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --silent --show-error -X POST \
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
   -H @- \
   -F "report=@/tmp/cargo-mutants-outcomes.json.gz;type=application/gzip" \
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
@@ -153,7 +154,7 @@ mutant writes one session file per run; upload the newest.
 
 ```bash
 gzip -c "$(ls -t .mutant/results/*.json | head -n 1)" > /tmp/mutant-session.json.gz
-printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --silent --show-error -X POST \
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
   -H @- \
   -F "report=@/tmp/mutant-session.json.gz;type=application/gzip" \
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
@@ -177,7 +178,7 @@ mutation_test --rules shell-rules.xml -f junit -o reports mutation-test.xml   # 
 ```bash
 python3 scripts/mutmut_to_stryker.py mutants . "$PROJECT_KEY" > /tmp/mutmut-stryker.json
 gzip -c /tmp/mutmut-stryker.json > /tmp/mutmut-stryker.json.gz
-printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --silent --show-error -X POST \
+printf 'Authorization: Bearer %s\n' "$SONAR_TOKEN" | curl --fail --silent --show-error -X POST \
   -H @- \
   -F "report=@/tmp/mutmut-stryker.json.gz;type=application/gzip" \
   "$SONAR_HOST_URL/api/chillcode_mutation/upload?projectKey=$PROJECT_KEY&branch=${DRONE_BRANCH:-main}"
@@ -202,7 +203,7 @@ printf 'Authorization: Bearer %s\n' "$MUTATION_UPLOAD_TOKEN" | curl --fail --sil
 Each command writes `<output-file>.gz`. `scripts/upload-mutation-report.sh` accepts that artifact:
 
 ```bash
-MUTATION_UPLOAD_TOKEN="$MUTATION_UPLOAD_TOKEN" ./scripts/upload-mutation-report.sh \
+SONAR_TOKEN="$SONAR_TOKEN" ./scripts/upload-mutation-report.sh \
   "$PROJECT_KEY" "${DRONE_BRANCH:-main}" "$(git rev-parse HEAD)" \
   /tmp/mutmut.gz "$SONAR_HOST_URL"
 ```
@@ -213,13 +214,21 @@ The helper sends the commit as a `commit` query parameter, which the server igno
 
 A branch keeps one report per mutation tool, so a repository whose CI uploads twice per run (for example PIT for the backend and Stryker for the frontend) shows both, not only the last upload.
 
-- Each upload is stored under a tool name: the optional `tool` parameter (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, otherwise 400 and nothing stored; stored and matched in lower case, so `Stryker` and `stryker` are one tool) or, without it, a name derived from the report: its tool plus the sorted languages of its files, lower case, for example `pitest-java`, `stryker-typescript`, `stryker-net-csharp`, `mull-cpp` or `stryker-python` (a mutmut report converted to Stryker JSON). Characters outside the name alphabet become `_`; a report without a usable tool name is `unknown`. The upload's JSON answer names the tool it was stored under (`tool`). An upload replaces only that tool's report; when it names its tool explicitly it also replaces a report stored without a name under its derived name, and a legacy report of that derived kind, so a client that starts sending `tool` does not count twice.
-- At most `chillcode.mutation.maxToolsPerBranch` (default 8) tool reports per branch: a store under a new name that would exceed it answers 413 (`Payload Too Large`) and stores nothing. Stale reports and a legacy report of another kind occupy a slot; replacing an existing tool (or the report the upload supersedes) never needs one. The check runs under a per-branch lock. Reads deserialize at most the newest `maxToolsPerBranch` reports.
-- Files: `<storage>/<project>/<branch>/tools/<tool>.json.gz`, written to a temporary file and moved into place atomically.
-- `download`, `summary`, `status`, `badge` and the Sonar measures read the aggregate of the branch's tools: files and mutants side by side (a file reported by two tools becomes one row with both tools' mutants), counts summed and the score recomputed over all mutants with the same formula as a single tool's. A single tool reads exactly as before. `summary` adds a per-tool breakdown `tools` (tool name, report tool, language, `updatedAt`, score and counts per tool); with several tools its `tool` and `language` list the distinct values, comma-separated.
+- Each upload is stored under a tool name: the optional `tool` parameter (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, otherwise 400 and nothing stored; stored and matched in lower case, so `Stryker` and `stryker` are one tool) or, without it, a name derived from the report: its tool plus the sorted languages of its files, lower case, for example `pitest-java`, `stryker-typescript`, `stryker-net-csharp`, `mull-cpp` or `stryker-python` (a mutmut report converted to Stryker JSON). Characters outside the name alphabet become `_`; a report without a usable tool name is `unknown`. A PIT run without mutations has no file but is named `pitest-java` like every other PIT run, so it replaces the earlier PIT report instead of leaving it to be aggregated stale; it never touches another tool's report or a PIT report stored under another name (for example `--tool-key pitest-kotlin`). The upload's JSON answer names the tool it was stored under (`tool`). An upload replaces only that tool's report; when it names its tool explicitly it also replaces a report stored without a name under its derived name, and a legacy report of that derived kind, so a client that starts sending `tool` does not count twice.
+- At most `chillcode.mutation.maxToolsPerBranch` (default 8) tool reports per branch: a store under a new name that would exceed it answers 413 (`Payload Too Large`) and stores nothing. Stale reports and a legacy report of another kind occupy a slot; replacing an existing tool (or the report the upload supersedes) never needs one. The check runs under the branch's lock: one of 64 locks that all branch directories share by hash, so the locks stay bounded however many branch names clients send. Reads deserialize at most the newest `maxToolsPerBranch` reports.
+- Files: `<storage>/@mutation-reports/<project>/<branch>/tools/<tool>.json.gz`, written to a temporary file and moved into place atomically. See "Storage layout" below for how project key and branch become directory names.
+- `download`, `summary`, `status`, `badge` and the Sonar measures read the aggregate of the branch's tools: files and mutants side by side (a file reported by two tools becomes one row with both tools' mutants and the alphabetically first language they give it, whatever order they uploaded in), counts summed and the score recomputed over all mutants with the same formula as a single tool's. A single tool reads exactly as before. `summary` adds a per-tool breakdown `tools` (tool name, report tool, language, `updatedAt`, score and counts per tool); with several tools its `tool` and `language` list the distinct values, comma-separated.
 - Stale tools: a tool report stored more than `chillcode.mutation.toolRetentionDays` (default 14) days before the branch's newest tool report is ignored by all reads but kept on disk, so a tool that stopped uploading drops out of the numbers instead of freezing them. It counts again with its next upload. To remove it at once, call `delete` with its `tool`.
-- Legacy reports (plugin 1.1.0 and older, `<storage>/<project>/<branch>/current.json.gz`) are read as one tool under their derived name until that tool uploads again, which removes the legacy file; no migration is needed. An unreadable report file is skipped with a warning.
-- `delete` without `tool` removes every tool report of the branch (the legacy one included); with `tool` only that tool's. The pull-request report cleanup removes all tool reports of a `pull-<n>`/`PR-<n>` branch once its newest one is older than `chillcode.mutation.retention.prDays`; it never enters a root whose name starts with `@` (mutation state, CI handoff).
+- Legacy single reports (plugin 1.1.0 and older, `current.json.gz` in the branch directory) are read as one tool under their derived name until that tool uploads again, which removes the legacy file. An unreadable report file is skipped with a warning.
+- `delete` without `tool` removes every tool report of the branch (the legacy one included); with `tool` only that tool's. Pull-request report directories (`pull-<n>`/`PR-<n>`) are not removed automatically: the plugin contains a cleanup for them (it would remove all tool reports of such a branch once its newest one is older than `chillcode.mutation.retention.prDays`, cover `@mutation-reports` and the legacy directories not moved yet, and never enter another root whose name starts with `@`), but nothing runs it today.
+
+### Storage layout
+
+Reports live under `<storage>/@mutation-reports/<project>/<branch>/`. Project key and branch are encoded injectively, like the mutation state and the CI handoff: letters, digits, `.` and `-` stay, every other UTF-8 byte (including `_`) becomes `_` plus two hex digits. So `a:b` and `a_b`, or `feature/x` and `feature_x`, never share a directory, and a caller allowed to write one project cannot read or overwrite another project's report through a similar key. Empty, dot-only or over-long values (encoded segment above 255 characters), and values with a lone UTF-16 surrogate (which has no UTF-8 form), answer 400.
+
+Plugin 1.2.0 and older kept reports in `<storage>/<project>/<branch>/`, with every character outside `[a-zA-Z0-9._-]` replaced by `_`, so different keys could share one directory. After the upgrade, a legacy directory is used only by the one key that provably owns it: both project key and branch consist of letters, digits, `.` and `-` only (no `_`). Such a value keeps every character under the old replacement, and any other value with the same directory name would have needed a kept character at each position, so it is the same value. Every live project key and the branch `main` qualify. On its first access (any read, upload, delete or the measures of an analysis), that legacy branch directory is moved to its new place with one atomic rename under the branch lock: a crash leaves the old or the new directory, and the next access completes the move. A symbolic link, or a directory below one, is never moved. If the new directory already exists, it wins and the legacy one is left alone.
+
+Legacy data of any other key (for example a project key with `_` or `:`, or a branch like `feature/x`) is never read, moved or deleted through that key; it stays on disk until removed by hand (the pull-request report cleanup is not run today, so this holds for old `pull-<n>`/`PR-<n>` directories too). Such a key starts empty, and its next upload creates its report in the new layout.
 
 ## Mutation state (incremental runs)
 
@@ -227,11 +236,15 @@ Incremental mutation runs keep a tool-native state file between runs, for exampl
 
 - `name` is one file name matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; anything else, including path separators, `..` or a leading dot, answers 400.
 - An upload replaces only the file with the same project, branch and name, atomically: a reader sees the old or the new file, never a mix. Other branches and names are untouched.
-- Files live under `<storage>/@mutation-state/<project>/<branch>/<name>` (with the default storage `/opt/sonarqube/mutation-reports/@mutation-state/...`). Project key and branch are encoded injectively, like the CI handoff's project directory: letters, digits, `.` and `-` stay, every other UTF-8 byte (including `_`) becomes `_` plus two hex digits, so `a:b`/`a_b` and `feature/x`/`feature_x` never share a file. Empty, dot-only or over-long values (encoded segment above 255 characters) answer 400. Deleting the branch's report (`delete`) or the pull-request report cleanup never removes state files.
+- Files live under `<storage>/@mutation-state/<project>/<branch>/<name>` (with the default storage `/opt/sonarqube/mutation-reports/@mutation-state/...`). Project key and branch are encoded injectively, like the CI handoff's project directory: letters, digits, `.` and `-` stay, every other UTF-8 byte (including `_`) becomes `_` plus two hex digits, so `a:b`/`a_b` and `feature/x`/`feature_x` never share a file. Empty, dot-only or over-long values (encoded segment above 255 characters), and values with a lone UTF-16 surrogate (which has no UTF-8 form), answer 400. Deleting the branch's report (`delete`) or the pull-request report cleanup never removes state files.
 - `state_download` streams the stored bytes as `application/octet-stream` with their SHA-256 in the `X-Content-SHA256` header, or answers 404.
 - The upload streams to a temporary file. Above `chillcode.mutation.state.maxSize` (default 64 MiB) it answers 413 and leaves no partial file.
+- Quota per project, over all its branches and names: at most `chillcode.mutation.state.maxFilesPerProject` files (default 128) and `chillcode.mutation.state.maxBytesPerProject` bytes (default 1 GiB). An upload that would exceed either answers 413 (`Payload Too Large`, the message names the limit and its setting), stores nothing and leaves no temporary file. Replacing an existing project/branch/name counts with its new size minus the old one and never fails on the file count, so a nightly run can always refresh its own state within the byte limit. Check and write happen under one per-project lock, so two parallel uploads cannot both take the last slot.
+- Idle cleanup: a state file that was neither uploaded nor downloaded for `chillcode.mutation.state.idleDays` days (default 60; a file exactly that old goes) is removed. The removal runs on `state_upload` for the same project only, before the quota check, so idle files free quota; it removes at most 64 files per upload, never follows a symbolic link, never touches the file being replaced, and removes branch directories it empties. A download marks the file as used (its modification time becomes the download time). A cleanup error is logged and the upload goes on. Nothing else triggers the sweep: a project that stops uploading state keeps its state files, however idle, until an administrator removes them with `state_delete`. Idleness rather than SonarQube's branch list decides, because a state's branch name is chosen by the client and need not exist as a SonarQube branch.
 
-**Authorization:** both actions require SonarQube's "Execute Analysis" permission on that project (project permission or global). The plugin asks SonarQube itself through the local web-service connector, with the same call the scanner makes before pushing an analysis (`batch/project?key=`, only 200 allows), so the CI job's existing analysis token (`sonar_token`) is enough and no further token exists. A project analysis token passes only for its own project. On this instance the group `sonar-users` holds the global scan permission, so any logged-in user token currently passes for every project. An anonymous caller gets 401, a caller without the permission on that project 403; any error during the check also answers 403. The mutation upload token is not accepted here: it is global for every project.
+**Authorization:** both actions require SonarQube's "Execute Analysis" permission on that project (project permission or global). The plugin asks SonarQube itself through the local web-service connector, with the same call the scanner makes before pushing an analysis (`batch/project?key=`, only 200 allows), so the CI job's existing analysis token (`sonar_token`) is enough and no further token exists. A project analysis token passes only for its own project. On this instance the group `sonar-users` holds the global scan permission, so any logged-in user token currently passes for every project. An anonymous caller gets 401, a caller without the permission on that project 403; any error during the check also answers 403.
+
+**Deleting a state:** `state_delete` (same `projectKey`, `branch` and `name` as the upload) removes one state file a tool no longer reads, for example a replaced `pit-history.bin`. It is no part of a CI run, so only a caller with SonarQube's global "Administer System" permission may use it: an anonymous caller gets 401, any other caller 403, also with "Execute Analysis" on the project. The plugin reads the caller's global permissions from `api/users/current` through the local web-service connector and fails closed on any error or unexpected answer. It answers JSON with `status: deleted` or 404 when there is no such file, and removes the branch and project directories it empties.
 
 Accepted risk: a pull-request build of the same project holds the same analysis token and could overwrite a branch's state, which only skews the next incremental run's score. Mutation pipelines must therefore receive no secrets that pull-request builds do not already have, so a tampered state file (for example PIT's Java-serialized history) cannot reach additional secrets.
 
@@ -259,7 +272,7 @@ The upload answers JSON with `projectKey`, `branch`, `name`, `size`, `sha256` an
 
 A CI stage that cannot mount the build's shared volume (for example a Windows exec runner) hands files such as coverage reports to a later stage of the same build through the plugin. Files are kept per project and commit and removed after the TTL (`chillcode.ci.handoff.ttlHours`, 48 hours by default); they are opaque bytes, stored and returned unchanged.
 
-Authentication is the build's own SonarQube token (`SONAR_TOKEN`): every handoff action requires the SonarQube permission **Execute Analysis** on the named project, the permission an analysis already needs. There is no extra token. Without a valid login the answer is 401, without Execute Analysis on that project 403. The plugin asks SonarQube itself (`batch/project`, the scanner's own bootstrap call), so project analysis tokens are limited to their project and a failed check is always 403. Note that on an instance where a group holds the global Execute Analysis permission, every member passes for every project. A project that does not exist in SonarQube yet (no project created and no analysis so far) answers 403, because SonarQube itself answers 404 for the unknown key; create the project or run its first analysis before using the handoff.
+Authentication is the build's own SonarQube token (`SONAR_TOKEN`): every handoff action requires the SonarQube permission **Execute Analysis** on the named project, the permission an analysis already needs. There is no extra token. Without a valid login the answer is 401, without Execute Analysis on that project 403. The plugin asks SonarQube itself (`batch/project`, the scanner's own bootstrap call), so project analysis tokens are limited to their project and a failed check is always 403. The check runs on every call and is never cached, so a revoked permission takes effect with the next call. Note that on an instance where a group holds the global Execute Analysis permission, every member passes for every project. A project that does not exist in SonarQube yet (no project created and no analysis so far) answers 403, because SonarQube itself answers 404 for the unknown key; create the project or run its first analysis before using the handoff.
 
 `commit` is the full lowercase commit SHA (40 or 64 hex characters). `name` starts with a letter or digit and continues with letters, digits, `.`, `_` or `-` (at most 128 characters); uploading the same name again for the same commit replaces the file atomically, so a re-run build does not fail. Hand the token to curl on stdin (`-H @-`), never on the command line.
 
@@ -284,19 +297,20 @@ Limits (each answered 413, nothing partial is kept): one file at most `chillcode
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /api/chillcode_mutation/upload?projectKey={key}&branch={branch}[&tool={tool}]` | Store a gzip-compressed report of any tool under "Supported report inputs", or a normalized report, as the report of one tool (see "Reports per tool"). `report` is required multipart data. Requires `Authorization: Bearer $MUTATION_UPLOAD_TOKEN`. |
+| `POST /api/chillcode_mutation/upload?projectKey={key}&branch={branch}[&tool={tool}]` | Store a gzip-compressed report of any tool under "Supported report inputs", or a normalized report, as the report of one tool (see "Reports per tool"). `report` is required multipart data. Requires "Execute Analysis" on the project. |
 | `GET /api/chillcode_mutation/download?projectKey={key}&branch={branch}` | Return the normalized report aggregated over the branch's tools. |
 | `GET /api/chillcode_mutation/summary?projectKey={key}&branch={branch}` | Return mutation score and aggregate counts, plus the per-tool breakdown `tools`. |
 | `GET /api/chillcode_mutation/status?projectKey={key}&branch={branch}` | Return whether a report exists and its basic score data. |
-| `POST /api/chillcode_mutation/delete?projectKey={key}&branch={branch}[&tool={tool}]` | Delete the stored reports of a project/branch, or only one tool's. Requires `Authorization: Bearer $MUTATION_UPLOAD_TOKEN`. |
+| `POST /api/chillcode_mutation/delete?projectKey={key}&branch={branch}[&tool={tool}]` | Delete the stored reports of a project/branch, or only one tool's. Requires "Execute Analysis" on the project. |
 | `GET /api/chillcode_mutation/badge?projectKey={key}&branch={branch}` | Return a mutation-score SVG badge. |
 | `POST /api/chillcode_mutation/state_upload?projectKey={key}&branch={branch}&name={name}` | Store a raw mutation-tool state file (multipart part `state`) byte for byte, replacing only the same project, branch and name. Requires "Execute Analysis" on the project. |
 | `GET /api/chillcode_mutation/state_download?projectKey={key}&branch={branch}&name={name}` | Return the stored state file as `application/octet-stream` with header `X-Content-SHA256`; 404 when absent. Requires "Execute Analysis" on the project. |
+| `POST /api/chillcode_mutation/state_delete?projectKey={key}&branch={branch}&name={name}` | Delete one stored state file and the branch and project directories this empties; 404 when absent, 400 for an invalid name, project key or branch. Requires the global "Administer System" permission. |
 | `POST /api/chillcode_ci/handoff_upload?projectKey={key}&commit={sha}&name={name}` | Store a CI handoff file (`file` is required multipart data). Answers `name`, `size`, `sha256`, `expiresAt`. Requires Execute Analysis on the project. |
 | `GET /api/chillcode_ci/handoff_download?projectKey={key}&commit={sha}&name={name}` | Return the file as `application/octet-stream` with header `X-Content-SHA256`; 404 when absent or expired. Requires Execute Analysis on the project. |
 | `GET /api/chillcode_ci/handoff_list?projectKey={key}&commit={sha}` | List the live files (`name`, `size`, `sha256`, `uploadedAt`, `expiresAt`). Requires Execute Analysis on the project. |
 
-`branch` defaults to `main` when omitted. `download`, `summary` and `status` answer 404 unless the caller may browse the project in SonarQube; `badge` stays public so a README can embed it. `state_upload` and `state_download` answer 401 to an anonymous caller and 403 without "Execute Analysis" on the project.
+`branch` defaults to `main` when omitted. `download`, `summary` and `status` answer 404 unless the caller may browse the project in SonarQube; `badge` stays public so a README can embed it. `upload`, `delete`, `state_upload` and `state_download` answer 401 to an anonymous caller and 403 without "Execute Analysis" on the project.
 
 ## Quality gate
 

@@ -13,8 +13,6 @@ import ch.chillcode.sonar.quality.mutation.parser.MutationReportParser;
 import ch.chillcode.sonar.quality.mutation.storage.MutationReportStorageService;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -33,23 +31,6 @@ class MutationWebServiceTest {
 
     assertArrayEquals(
         report, MutationWebService.readLimited(new ByteArrayInputStream(report), report.length));
-  }
-
-  @Test
-  void loadsTokenFromASwarmSecretFile() throws IOException {
-    Path tokenFile = Files.createTempFile("mutation-upload-token", ".txt");
-    try {
-      Files.writeString(tokenFile, "token-value\n");
-
-      assertEquals("token-value", MutationWebService.readUploadToken(tokenFile));
-    } finally {
-      Files.deleteIfExists(tokenFile);
-    }
-  }
-
-  @Test
-  void failsClosedWhenTheSwarmSecretFileIsMissing() {
-    assertNull(MutationWebService.readUploadToken(Path.of("/missing/mutation-upload-token")));
   }
 
   @Test
@@ -163,14 +144,22 @@ class MutationWebServiceTest {
     assertNotNull(controller.action("delete"));
     assertTrue(controller.action("delete").isPost());
     assertNotNull(controller.action("badge"));
+
+    WebService.Action stateDelete = controller.action("state_delete");
+    assertNotNull(stateDelete);
+    assertTrue(stateDelete.isPost());
+    assertEquals("1.3", stateDelete.since());
+    assertTrue(stateDelete.param("projectKey").isRequired());
+    assertFalse(stateDelete.param("branch").isRequired());
+    assertTrue(stateDelete.param("name").isRequired());
+    assertNull(stateDelete.responseExample(), "a POST action needs no response example");
   }
 
   @Test
   void handlesStatusAction() throws Exception {
     MutationReportStorageService storage =
         org.mockito.Mockito.mock(MutationReportStorageService.class);
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "secret");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     WebService.Context context = new WebService.Context();
     service.define(context);
 
@@ -212,8 +201,7 @@ class MutationWebServiceTest {
   void handlesSummaryAction() throws Exception {
     MutationReportStorageService storage =
         org.mockito.Mockito.mock(MutationReportStorageService.class);
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "secret");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     WebService.Context context = new WebService.Context();
     service.define(context);
 
@@ -262,8 +250,7 @@ class MutationWebServiceTest {
   void handlesDeleteAction() throws Exception {
     MutationReportStorageService storage =
         org.mockito.Mockito.mock(MutationReportStorageService.class);
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "secret-token");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     WebService.Context context = new WebService.Context();
     service.define(context);
 
@@ -271,16 +258,16 @@ class MutationWebServiceTest {
 
     // Case 1: Unauthorized
     Request req1 = org.mockito.Mockito.mock(Request.class);
-    org.mockito.Mockito.when(req1.header("Authorization"))
-        .thenReturn(java.util.Optional.of("Bearer wrong"));
+    org.mockito.Mockito.when(req1.localConnector()).thenReturn(LocalConnectors.scanner());
+    org.mockito.Mockito.when(req1.mandatoryParam("projectKey")).thenReturn("proj1");
     RecordingResponse res1 = new RecordingResponse();
     deleteAction.handler().handle(req1, res1);
     assertEquals(403, res1.status());
 
     // Case 2: Authorized
     Request req2 = org.mockito.Mockito.mock(Request.class);
-    org.mockito.Mockito.when(req2.header("Authorization"))
-        .thenReturn(java.util.Optional.of("Bearer secret-token"));
+    org.mockito.Mockito.when(req2.localConnector())
+        .thenReturn(LocalConnectors.scanner("proj1", "development-standards"));
     org.mockito.Mockito.when(req2.mandatoryParam("projectKey")).thenReturn("proj1");
     org.mockito.Mockito.when(req2.param("branch")).thenReturn("main");
 
@@ -296,16 +283,15 @@ class MutationWebServiceTest {
     MutationReportStorageService storage =
         org.mockito.Mockito.mock(MutationReportStorageService.class);
     org.mockito.Mockito.when(storage.getMaxReportSize()).thenReturn(10L * 1024 * 1024);
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "secret-token");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     WebService.Context context = new WebService.Context();
     service.define(context);
 
     WebService.Action uploadAction = context.controller("api/chillcode_mutation").action("upload");
 
     Request req = org.mockito.Mockito.mock(Request.class);
-    org.mockito.Mockito.when(req.header("Authorization"))
-        .thenReturn(java.util.Optional.of("Bearer secret-token"));
+    org.mockito.Mockito.when(req.localConnector())
+        .thenReturn(LocalConnectors.scanner("proj1", "development-standards"));
     org.mockito.Mockito.when(req.mandatoryParam("projectKey")).thenReturn("proj1");
     org.mockito.Mockito.when(req.param("branch")).thenReturn("main");
 
@@ -353,8 +339,7 @@ class MutationWebServiceTest {
     report.setSummary(summary);
     org.mockito.Mockito.when(storage.loadReport("proj1", "main")).thenReturn(report);
 
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "secret-token");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     WebService.Context context = new WebService.Context();
     service.define(context);
     Request request = org.mockito.Mockito.mock(Request.class);
@@ -377,8 +362,7 @@ class MutationWebServiceTest {
   void rendersInactiveBadgeWhenReportDoesNotExist() throws Exception {
     MutationReportStorageService storage =
         org.mockito.Mockito.mock(MutationReportStorageService.class);
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "secret-token");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     WebService.Context context = new WebService.Context();
     service.define(context);
     Request request = org.mockito.Mockito.mock(Request.class);
@@ -400,8 +384,7 @@ class MutationWebServiceTest {
   void handlesDownloadAuthorizationMissingReportAndBranchDefaults() throws Exception {
     MutationReportStorageService storage =
         org.mockito.Mockito.mock(MutationReportStorageService.class);
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "secret-token");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     WebService.Context context = new WebService.Context();
     service.define(context);
     WebService.Action download = context.controller("api/chillcode_mutation").action("download");
@@ -444,115 +427,6 @@ class MutationWebServiceTest {
         () -> MutationWebService.readLimited(new ByteArrayInputStream(report), report.length - 1));
   }
 
-  @Test
-  void validatesSonarTokenSuccessfully() {
-    LocalConnector connector = connectorAnswering(200, "{\"isLoggedIn\":true}");
-    assertTrue(MutationWebService.isValidSonarToken(connector, "Bearer squ_valid_token"));
-  }
-
-  @Test
-  void rejectsInvalidSonarToken() {
-    LocalConnector connector = connectorAnswering(200, "{\"isLoggedIn\":false}");
-    assertFalse(MutationWebService.isValidSonarToken(connector, "Bearer squ_invalid_token"));
-  }
-
-  @Test
-  void rejectsSonarTokenOnNon200Response() {
-    LocalConnector connector = connectorAnswering(401, "{\"isLoggedIn\":false}");
-    assertFalse(MutationWebService.isValidSonarToken(connector, "Bearer squ_token"));
-  }
-
-  @Test
-  void handlesExceptionDuringTokenValidationSafely() {
-    LocalConnector throwingConnector =
-        call -> {
-          throw new RuntimeException("connection error");
-        };
-    assertFalse(MutationWebService.isValidSonarToken(throwingConnector, "Bearer squ_token"));
-    assertFalse(MutationWebService.isValidSonarToken(null, "Bearer squ_token"));
-    assertFalse(MutationWebService.isValidSonarToken(connectorAnswering(200), null));
-    assertFalse(MutationWebService.isValidSonarToken(connectorAnswering(200), "   "));
-  }
-
-  @Test
-  void authorizesMutationWriteWithValidSonarToken() throws IOException {
-    MutationWebService service =
-        new MutationWebService(
-            new MutationReportParser(), new MutationReportStorageService(), "configured-secret");
-
-    Request req = org.mockito.Mockito.mock(Request.class);
-    org.mockito.Mockito.when(req.header("Authorization"))
-        .thenReturn(java.util.Optional.of("Bearer squ_sonar_token"));
-    org.mockito.Mockito.when(req.localConnector())
-        .thenReturn(connectorAnswering(200, "{\"isLoggedIn\":true}"));
-
-    RecordingResponse res = new RecordingResponse();
-    assertTrue(service.authorizeMutationWrite(req, res));
-    assertNull(res.status());
-  }
-
-  @Test
-  void authorizesMutationWriteWithValidSonarTokenWhenNoSecretConfigured() throws IOException {
-    MutationWebService service =
-        new MutationWebService(
-            new MutationReportParser(), new MutationReportStorageService(), null);
-
-    Request req = org.mockito.Mockito.mock(Request.class);
-    org.mockito.Mockito.when(req.header("Authorization"))
-        .thenReturn(java.util.Optional.of("Bearer squ_sonar_token"));
-    org.mockito.Mockito.when(req.localConnector())
-        .thenReturn(connectorAnswering(200, "{\"isLoggedIn\":true}"));
-
-    RecordingResponse res = new RecordingResponse();
-    assertTrue(service.authorizeMutationWrite(req, res));
-    assertNull(res.status());
-  }
-
-  @Test
-  void rejectsMutationWriteWithInvalidTokenWhenSecretConfigured() throws IOException {
-    MutationWebService service =
-        new MutationWebService(
-            new MutationReportParser(), new MutationReportStorageService(), "configured-secret");
-
-    Request req = org.mockito.Mockito.mock(Request.class);
-    org.mockito.Mockito.when(req.header("Authorization"))
-        .thenReturn(java.util.Optional.of("Bearer invalid_token"));
-    org.mockito.Mockito.when(req.localConnector())
-        .thenReturn(connectorAnswering(200, "{\"isLoggedIn\":false}"));
-
-    RecordingResponse res = new RecordingResponse();
-    assertFalse(service.authorizeMutationWrite(req, res));
-    assertEquals(403, res.status());
-  }
-
-  @Test
-  void answersNotConfiguredWhenNoSecretAndInvalidToken() throws IOException {
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), new MutationReportStorageService(), "");
-
-    Request req = org.mockito.Mockito.mock(Request.class);
-    org.mockito.Mockito.when(req.header("Authorization"))
-        .thenReturn(java.util.Optional.of("Bearer invalid_token"));
-    org.mockito.Mockito.when(req.localConnector())
-        .thenReturn(connectorAnswering(200, "{\"isLoggedIn\":false}"));
-
-    RecordingResponse res = new RecordingResponse();
-    assertFalse(service.authorizeMutationWrite(req, res));
-    assertEquals(503, res.status());
-  }
-
-  @Test
-  void readsAnEmptySecretFileAsNoToken() throws IOException {
-    Path tokenFile = Files.createTempFile("mutation-upload-token", ".txt");
-    try {
-      Files.writeString(tokenFile, "  \n");
-
-      assertNull(MutationWebService.readUploadToken(tokenFile));
-    } finally {
-      Files.deleteIfExists(tokenFile);
-    }
-  }
-
   @ParameterizedTest
   @org.junit.jupiter.params.provider.CsvSource(
       value = {"NULL, main", "'', main", "feature, feature"},
@@ -562,24 +436,6 @@ class MutationWebServiceTest {
     org.mockito.Mockito.when(request.param("branch")).thenReturn(given);
 
     assertEquals(expected, MutationWebService.branchOf(request));
-  }
-
-  @Test
-  void answersNotConfiguredToAnAnonymousWriteWithoutSecret() throws IOException {
-    MutationWebService service =
-        new MutationWebService(
-            new MutationReportParser(), new MutationReportStorageService(), null);
-    Request request = org.mockito.Mockito.mock(Request.class);
-    org.mockito.Mockito.when(request.header("Authorization"))
-        .thenReturn(java.util.Optional.empty());
-
-    RecordingResponse response = new RecordingResponse();
-    assertFalse(service.authorizeMutationWrite(request, response));
-
-    assertEquals(503, response.status());
-    assertEquals("Mutation upload is not configured", response.body());
-    // A missing header is never sent to SonarQube for validation.
-    org.mockito.Mockito.verify(request, org.mockito.Mockito.never()).localConnector();
   }
 
   private static WebService.Action action(MutationWebService service, String key) {
@@ -593,18 +449,18 @@ class MutationWebServiceTest {
   void refusesAnUnauthorizedWriteBeforeTouchingStorage(String key) throws Exception {
     MutationReportStorageService storage =
         org.mockito.Mockito.mock(MutationReportStorageService.class);
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "secret-token");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     Request request = org.mockito.Mockito.mock(Request.class);
-    org.mockito.Mockito.when(request.header("Authorization"))
-        .thenReturn(java.util.Optional.of("Bearer wrong"));
+    org.mockito.Mockito.when(request.localConnector()).thenReturn(LocalConnectors.scanner());
+    org.mockito.Mockito.when(request.mandatoryParam("projectKey")).thenReturn("proj1");
 
     RecordingResponse response = new RecordingResponse();
     action(service, key).handler().handle(request, response);
 
     assertEquals(403, response.status());
     org.mockito.Mockito.verifyNoInteractions(storage);
-    org.mockito.Mockito.verify(request, org.mockito.Mockito.never()).mandatoryParam("projectKey");
+    org.mockito.Mockito.verify(request, org.mockito.Mockito.never())
+        .paramAsInputStream(org.mockito.ArgumentMatchers.anyString());
   }
 
   @ParameterizedTest
@@ -612,8 +468,7 @@ class MutationWebServiceTest {
   void hidesAProjectTheCallerMayNotBrowse(String key) throws Exception {
     MutationReportStorageService storage =
         org.mockito.Mockito.mock(MutationReportStorageService.class);
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "secret-token");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     Request request = org.mockito.Mockito.mock(Request.class);
     org.mockito.Mockito.when(request.mandatoryParam("projectKey")).thenReturn("private");
     org.mockito.Mockito.when(request.localConnector()).thenReturn(connectorAnswering(403));
@@ -631,11 +486,10 @@ class MutationWebServiceTest {
     MutationReportStorageService storage =
         org.mockito.Mockito.mock(MutationReportStorageService.class);
     org.mockito.Mockito.when(storage.getMaxReportSize()).thenReturn(1024L);
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "secret-token");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     Request request = org.mockito.Mockito.mock(Request.class);
-    org.mockito.Mockito.when(request.header("Authorization"))
-        .thenReturn(java.util.Optional.of("Bearer secret-token"));
+    org.mockito.Mockito.when(request.localConnector())
+        .thenReturn(LocalConnectors.scanner("proj1", "development-standards"));
     org.mockito.Mockito.when(request.mandatoryParam("projectKey")).thenReturn("proj1");
     org.mockito.Mockito.when(request.paramAsInputStream("report"))
         .thenReturn(new ByteArrayInputStream("not gzip".getBytes()));
@@ -655,11 +509,10 @@ class MutationWebServiceTest {
     MutationReportStorageService storage =
         org.mockito.Mockito.mock(MutationReportStorageService.class);
     org.mockito.Mockito.when(storage.getMaxReportSize()).thenReturn(1024L);
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "secret-token");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     Request request = org.mockito.Mockito.mock(Request.class);
-    org.mockito.Mockito.when(request.header("Authorization"))
-        .thenReturn(java.util.Optional.of("Bearer secret-token"));
+    org.mockito.Mockito.when(request.localConnector())
+        .thenReturn(LocalConnectors.scanner("proj1", "development-standards"));
     org.mockito.Mockito.when(request.mandatoryParam("projectKey")).thenReturn("proj1");
     java.io.ByteArrayOutputStream gzipped = new java.io.ByteArrayOutputStream();
     try (java.util.zip.GZIPOutputStream gos = new java.util.zip.GZIPOutputStream(gzipped)) {
@@ -685,11 +538,10 @@ class MutationWebServiceTest {
     MutationReportStorageService storage =
         org.mockito.Mockito.mock(MutationReportStorageService.class);
     org.mockito.Mockito.when(storage.getMaxReportSize()).thenReturn(10L * 1024 * 1024);
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "secret-token");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     Request request = org.mockito.Mockito.mock(Request.class);
-    org.mockito.Mockito.when(request.header("Authorization"))
-        .thenReturn(java.util.Optional.of("Bearer secret-token"));
+    org.mockito.Mockito.when(request.localConnector())
+        .thenReturn(LocalConnectors.scanner("proj1", "development-standards"));
     org.mockito.Mockito.when(request.mandatoryParam("projectKey"))
         .thenReturn("development-standards");
     byte[] report =
@@ -719,11 +571,10 @@ class MutationWebServiceTest {
   private static RecordingResponse upload(MutationReportStorageService storage, String report)
       throws Exception {
     org.mockito.Mockito.when(storage.getMaxReportSize()).thenReturn(10L * 1024 * 1024);
-    MutationWebService service =
-        new MutationWebService(new MutationReportParser(), storage, "secret-token");
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
     Request request = org.mockito.Mockito.mock(Request.class);
-    org.mockito.Mockito.when(request.header("Authorization"))
-        .thenReturn(java.util.Optional.of("Bearer secret-token"));
+    org.mockito.Mockito.when(request.localConnector())
+        .thenReturn(LocalConnectors.scanner("proj1", "development-standards"));
     org.mockito.Mockito.when(request.mandatoryParam("projectKey")).thenReturn("proj1");
     java.io.ByteArrayOutputStream gzipped = new java.io.ByteArrayOutputStream();
     try (java.util.zip.GZIPOutputStream gos = new java.util.zip.GZIPOutputStream(gzipped)) {

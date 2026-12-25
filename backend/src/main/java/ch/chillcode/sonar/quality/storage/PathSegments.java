@@ -12,6 +12,9 @@ import java.nio.charset.StandardCharsets;
  * plain replacement would map {@code a:b} and {@code a_b}, or {@code feature/x} and {@code
  * feature_x}, to one directory). Callers still refuse empty and dot-only values and segments longer
  * than {@link #MAX_LENGTH}.
+ *
+ * <p>Only well-formed UTF-16 is encoded: a lone surrogate has no UTF-8 form (Java would write it as
+ * {@code ?}, the same bytes as a real {@code ?}), so it is refused.
  */
 public final class PathSegments {
 
@@ -20,7 +23,15 @@ public final class PathSegments {
 
   private PathSegments() {}
 
+  /**
+   * The segment of {@code value}.
+   *
+   * @throws IllegalArgumentException when {@code value} holds a lone UTF-16 surrogate
+   */
   public static String escape(String value) {
+    if (value.codePoints().anyMatch(PathSegments::isSurrogate)) {
+      throw new IllegalArgumentException("The value is not well-formed Unicode (lone surrogate)");
+    }
     StringBuilder segment = new StringBuilder(value.length());
     for (byte b : value.getBytes(StandardCharsets.UTF_8)) {
       int c = b & 0xff;
@@ -38,5 +49,10 @@ public final class PathSegments {
       }
     }
     return segment.toString();
+  }
+
+  /** A code point that is half of a surrogate pair: what codePoints() yields for a lone half. */
+  private static boolean isSurrogate(int codePoint) {
+    return codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE;
   }
 }

@@ -5,11 +5,10 @@
 # the JAR was replaced, the previous one is put back and SonarQube restarted.
 set -eu
 
-artifact="backend/target/sonarqube-quality-plugin-1.2.0.jar"
+artifact="backend/target/sonarqube-quality-plugin-1.3.0.jar"
 plugin_host="omarchy@192.168.178.30"
 swarm_host="omarchy@192.168.178.32"
 service="sonarqube_sonarqube-app"
-upload_token_file="chillcode_mutation_upload_token"
 stage_dir="/home/omarchy/.cache/sonarqube-plugin-deploy"
 status_url="https://sonar.chillcode.de/api/system/status"
 replacing=false
@@ -96,15 +95,11 @@ leave() {
   exit "${code}"
 }
 
-# Before SonarQube is touched: the manager must accept the reading commands, and
-# the service must mount the upload token. A stopped SonarQube is no obstacle.
+# Before SonarQube is touched: the manager must accept the reading commands. A
+# stopped SonarQube is no obstacle. The service's secrets are neither read nor
+# changed: the plugin needs none since #89.
 running_tasks >/dev/null
 update_state >/dev/null
-mounted=$(on_swarm "inspect --format '{{range .Spec.TaskTemplate.ContainerSpec.Secrets}}{{println .File.Name}}{{end}}'")
-if ! printf '%s\n' "${mounted}" | grep -Fxq "${upload_token_file}"; then
-  echo "${service} does not mount /run/secrets/${upload_token_file}; see README, Deployment from Drone" >&2
-  exit 1
-fi
 
 artifact_sha=$(sha256sum "${artifact}" | awk '{print $1}')
 on_plugin_host "install -d -m 700 '${stage_dir}' && rm -f '${stage_dir}/candidate.jar'"

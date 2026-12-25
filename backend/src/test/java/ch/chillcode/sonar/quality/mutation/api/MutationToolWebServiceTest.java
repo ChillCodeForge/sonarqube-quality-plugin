@@ -71,7 +71,7 @@ class MutationToolWebServiceTest {
     Configuration config = mock(Configuration.class);
     when(config.get("chillcode.mutation.storage")).thenReturn(Optional.of(root.toString()));
     storage = new MutationReportStorageService(config);
-    service = new MutationWebService(new MutationReportParser(), storage, "secret-token");
+    service = new MutationWebService(new MutationReportParser(), storage);
   }
 
   private WebService.Action action(String key) {
@@ -90,7 +90,7 @@ class MutationToolWebServiceTest {
 
   private RecordingResponse upload(String body, String tool) throws Exception {
     Request request = mock(Request.class);
-    when(request.header("Authorization")).thenReturn(Optional.of("Bearer secret-token"));
+    when(request.localConnector()).thenReturn(LocalConnectors.scanner("proj"));
     when(request.mandatoryParam("projectKey")).thenReturn("proj");
     when(request.param("tool")).thenReturn(tool);
     when(request.paramAsInputStream("report")).thenReturn(new ByteArrayInputStream(gzip(body)));
@@ -138,7 +138,7 @@ class MutationToolWebServiceTest {
 
   private RecordingResponse delete(String tool) throws Exception {
     Request request = mock(Request.class);
-    when(request.header("Authorization")).thenReturn(Optional.of("Bearer secret-token"));
+    when(request.localConnector()).thenReturn(LocalConnectors.scanner("proj"));
     when(request.mandatoryParam("projectKey")).thenReturn("proj");
     when(request.param("tool")).thenReturn(tool);
     RecordingResponse response = new RecordingResponse();
@@ -194,6 +194,23 @@ class MutationToolWebServiceTest {
     assertEquals(7, report.path("summary").path("total").asInt());
     assertEquals(7, report.path("mutants").size());
     assertTrue(read("badge").body().contains("57.1%"));
+  }
+
+  /** #100: an upload of a PIT run without mutations replaces the earlier PIT report. */
+  @Test
+  void anEmptyPitRunLeavesNoStalePitReport() throws Exception {
+    upload(PIT, null);
+    upload(STRYKER, null);
+
+    RecordingResponse response = upload("<mutations></mutations>", null);
+
+    assertEquals("pitest-java", json(response).path("tool").asText());
+    assertEquals(
+        java.util.List.of("pitest-java", "stryker-typescript"),
+        storage.loadToolReports("proj", "main").stream()
+            .map(MutationReportStorageService.ToolReport::tool)
+            .toList());
+    assertEquals(3, storage.loadReport("proj", "main").getSummary().getTotal());
   }
 
   @Test

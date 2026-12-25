@@ -64,6 +64,12 @@ public class CiHandoffStorageService {
   /** Most entries one sweep deletes, so an upload never waits on an unbounded cleanup. */
   static final int MAX_SWEEP_ENTRIES = 10_000;
 
+  /**
+   * Shortest time between two sweeps an upload starts, so an upload does not enumerate every
+   * sidecar each time. Expired files stay invisible meanwhile: every read checks the expiry itself.
+   */
+  static final Duration SWEEP_INTERVAL = Duration.ofMinutes(5);
+
   private static final Pattern COMMIT = Pattern.compile("[0-9a-f]{40}([0-9a-f]{24})?");
   private static final Pattern NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
   private static final Pattern PROJECT_KEY = Pattern.compile("[A-Za-z0-9_.:-]+");
@@ -82,6 +88,9 @@ public class CiHandoffStorageService {
   private final Clock clock;
   private final ObjectMapper mapper = new ObjectMapper();
   private final Object lock = new Object();
+
+  /** When an upload may sweep again; guarded by {@link #lock}. */
+  private Instant nextSweep = Instant.MIN;
 
   public CiHandoffStorageService(Configuration config) {
     this(config, Clock.systemUTC());
@@ -129,7 +138,8 @@ public class CiHandoffStorageService {
 
   /**
    * Stores {@code content} as {@code name} for the project and commit, replacing a file of the same
-   * name atomically. Sweeps expired entries first.
+   * name atomically. Sweeps expired entries first when the last sweep is {@link #SWEEP_INTERVAL}
+   * old.
    *
    * @throws HandoffRejectedException 400 for an invalid key, commit or name; 413 above a limit
    * @throws IOException when the upload stream or the disk fails; nothing partial is left behind
@@ -138,7 +148,7 @@ public class CiHandoffStorageService {
       throws HandoffRejectedException, IOException {
     Path dir = commitDir(projectKey, commit);
     checkName(name);
-    sweepExpired();
+    sweepIfDue();
     String id = UUID.randomUUID().toString();
     Path dataTmp = dir.resolve("." + name + "." + id + TMP_SUFFIX);
     Path metaTmp = dir.resolve("." + name + "." + id + META_SUFFIX + TMP_SUFFIX);
@@ -177,6 +187,21 @@ public class CiHandoffStorageService {
   }
 
   /**
+   * Sweeps unless the last sweep started less than {@link #SWEEP_INTERVAL} ago. A failed sweep does
+   * not count, so the next upload tries again.
+   */
+  private void sweepIfDue() throws IOException {
+    synchronized (lock) {
+      Instant start = now();
+      if (start.isBefore(nextSweep)) {
+        return;
+      }
+      sweepExpired();
+      nextSweep = start.plus(SWEEP_INTERVAL);
+    }
+  }
+
+  /**
    * The locked first step of an upload: the file-count pre-check (before any byte is read), then
    * the directories and the empty temporary file. Both appear under the lock, so a concurrent sweep
    * never sees (and removes) the still-empty directories of this upload.
@@ -186,8 +211,18 @@ public class CiHandoffStorageService {
     synchronized (lock) {
       checkFileCount(usage(dir, name));
       createDirectories(dir);
-      Files.createFile(dataTmp);
+      createTemporaryFile(dataTmp);
     }
+  }
+
+  /** Creates the empty temporary file of an upload; called by {@link #prepareUpload} only. */
+  void createTemporaryFile(Path dataTmp) throws IOException {
+    Files.createFile(dataTmp);
+  }
+
+  /** Whether the calling thread holds the storage lock. Package-private for lock tests. */
+  boolean holdsLock() {
+    return Thread.holdsLock(lock);
   }
 
   /** The stored, unexpired file, or empty. The caller closes the returned download. */
@@ -219,9 +254,12 @@ public class CiHandoffStorageService {
   }
 
   /**
-   * Deletes expired entries below the root, at most {@link #MAX_SWEEP_ENTRIES}. A root that cannot
-   * be read fails the sweep, and with it the upload, instead of growing unnoticed; an unreadable
-   * project or commit directory is logged and skipped.
+   * Deletes expired entries below the root, at most {@link #MAX_SWEEP_ENTRIES} units of work: one
+   * per deleted entry and one per directory that could not be removed. A root that cannot be read
+   * fails the sweep, and with it the upload, instead of growing unnoticed; an unreadable project or
+   * commit directory is logged and skipped.
+   *
+   * @return the units of work spent
    */
   public int sweepExpired() throws IOException {
     return sweepExpired(MAX_SWEEP_ENTRIES);
@@ -231,44 +269,43 @@ public class CiHandoffStorageService {
     if (!Files.isDirectory(root)) {
       return 0;
     }
-    int deleted = 0;
+    int used = 0;
     synchronized (lock) {
       for (Path project : children(root)) {
-        if (deleted >= limit) {
+        if (used >= limit) {
           break;
         }
         if (Files.isDirectory(project, NOFOLLOW)) {
           try {
-            deleted += sweepProject(project, limit - deleted);
+            used += sweepProject(project, limit - used);
           } catch (IOException e) {
             skipped(project, e);
           }
         }
       }
     }
-    if (deleted > 0) {
-      LOG.debug("CI handoff sweep deleted {} expired entries", deleted);
+    if (used > 0) {
+      LOG.debug("CI handoff sweep spent {} of {} units", used, limit);
     }
-    return deleted;
+    return used;
   }
 
   private int sweepProject(Path project, int budget) throws IOException {
-    int deleted = 0;
+    int used = 0;
     for (Path commit : children(project)) {
-      if (deleted >= budget) {
+      if (used >= budget) {
         break;
       }
       if (Files.isDirectory(commit, NOFOLLOW)) {
         try {
-          deleted += sweepCommit(commit, budget - deleted);
-          deleteIfEmpty(commit);
+          used += sweepCommit(commit, budget - used);
+          used += deleteIfEmpty(commit);
         } catch (IOException e) {
           skipped(commit, e);
         }
       }
     }
-    deleteIfEmpty(project);
-    return deleted;
+    return used + deleteIfEmpty(project);
   }
 
   /** Only an unreadable root fails the sweep; an unreadable subtree is logged and left alone. */
@@ -328,12 +365,28 @@ public class CiHandoffStorageService {
     return !modified.plus(ttl).isAfter(now());
   }
 
-  private static void deleteIfEmpty(Path dir) throws IOException {
+  /**
+   * Removes a directory the sweep emptied. One that still holds live entries stays; one that cannot
+   * be removed is logged and costs one unit of the sweep budget, so undeletable directories cannot
+   * make a sweep unbounded.
+   *
+   * @return the units of the sweep budget spent: 1 for a failed removal, else 0
+   */
+  private int deleteIfEmpty(Path dir) {
     try {
-      Files.deleteIfExists(dir);
+      deleteDirectory(dir);
+      return 0;
     } catch (DirectoryNotEmptyException e) {
-      // Still holds live entries.
+      return 0; // still holds live entries
+    } catch (IOException e) {
+      skipped(dir, e);
+      return 1;
     }
+  }
+
+  /** Removes an empty directory. Package-private as a seam for removal failures. */
+  void deleteDirectory(Path dir) throws IOException {
+    Files.deleteIfExists(dir);
   }
 
   /** The entries of a directory, sorted. Package-private as a seam for listing failures. */

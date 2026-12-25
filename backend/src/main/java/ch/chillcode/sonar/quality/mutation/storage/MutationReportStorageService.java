@@ -9,13 +9,19 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributeView;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -49,6 +55,12 @@ public class MutationReportStorageService {
   private int toolRetentionDays;
   private int maxToolsPerBranch;
   private long maxStateSize;
+  private int maxStateFiles;
+  private long maxStateBytes;
+  private int stateIdleDays;
+  private int stateSweepBudget = STATE_SWEEP_BUDGET;
+  private Clock clock = Clock.systemUTC();
+  private final Map<Path, Object> stateLocks = new ConcurrentHashMap<>();
 
   private static final String FILE_NAME = "current.json.gz";
   private static final int REPORT_DEPTH = 3;
@@ -57,6 +69,18 @@ public class MutationReportStorageService {
 
   /** Largest raw mutation-state file (64 MiB) unless {@code chillcode.mutation.state.maxSize}. */
   static final long DEFAULT_MAX_STATE_SIZE = 64L * 1024 * 1024;
+
+  /** Most state files one project may hold, over all branches and names, by default. */
+  static final int DEFAULT_MAX_STATE_FILES = 128;
+
+  /** Most state bytes one project may hold, over all branches and names, by default (1 GiB). */
+  static final long DEFAULT_MAX_STATE_BYTES = 1024L * 1024 * 1024;
+
+  /** Days a state file may go neither uploaded nor downloaded before it is removed, by default. */
+  static final int DEFAULT_STATE_IDLE_DAYS = 60;
+
+  /** Most idle state files one {@code state_upload} removes, so a sweep stays cheap. */
+  static final int STATE_SWEEP_BUDGET = 64;
 
   public MutationReportStorageService() {
     this.storageRoot = Path.of(DEFAULT_ROOT);
@@ -67,6 +91,9 @@ public class MutationReportStorageService {
     this.toolRetentionDays = DEFAULT_TOOL_RETENTION_DAYS;
     this.maxToolsPerBranch = DEFAULT_MAX_TOOLS_PER_BRANCH;
     this.maxStateSize = DEFAULT_MAX_STATE_SIZE;
+    this.maxStateFiles = DEFAULT_MAX_STATE_FILES;
+    this.maxStateBytes = DEFAULT_MAX_STATE_BYTES;
+    this.stateIdleDays = DEFAULT_STATE_IDLE_DAYS;
   }
 
   private void ensureStorageDirectory() {
@@ -95,17 +122,64 @@ public class MutationReportStorageService {
       this.toolRetentionDays =
           config.getInt("chillcode.mutation.toolRetentionDays").orElse(DEFAULT_TOOL_RETENTION_DAYS);
       this.maxToolsPerBranch =
-          config
-              .getInt("chillcode.mutation.maxToolsPerBranch")
-              .orElse(DEFAULT_MAX_TOOLS_PER_BRANCH);
+          atLeast(
+              config.getInt(KEY_MAX_TOOLS_PER_BRANCH).orElse(DEFAULT_MAX_TOOLS_PER_BRANCH),
+              1,
+              DEFAULT_MAX_TOOLS_PER_BRANCH,
+              KEY_MAX_TOOLS_PER_BRANCH);
       this.maxStateSize =
           config.getLong("chillcode.mutation.state.maxSize").orElse(DEFAULT_MAX_STATE_SIZE);
+      this.maxStateFiles =
+          atLeast(
+              config
+                  .getInt("chillcode.mutation.state.maxFilesPerProject")
+                  .orElse(DEFAULT_MAX_STATE_FILES),
+              1,
+              DEFAULT_MAX_STATE_FILES,
+              "chillcode.mutation.state.maxFilesPerProject");
+      this.maxStateBytes =
+          atLeast(
+              config
+                  .getLong("chillcode.mutation.state.maxBytesPerProject")
+                  .orElse(DEFAULT_MAX_STATE_BYTES),
+              1L,
+              DEFAULT_MAX_STATE_BYTES,
+              "chillcode.mutation.state.maxBytesPerProject");
+      this.stateIdleDays =
+          atLeast(
+              config.getInt("chillcode.mutation.state.idleDays").orElse(DEFAULT_STATE_IDLE_DAYS),
+              0,
+              DEFAULT_STATE_IDLE_DAYS,
+              "chillcode.mutation.state.idleDays");
       ensureStorageDirectory();
     }
   }
 
   public long getMaxReportSize() {
     return maxReportSize;
+  }
+
+  /**
+   * The configured value, or {@code fallback} with a warning when it is below {@code minimum}: a
+   * mistyped limit must not turn every upload into 413.
+   */
+  private static <T extends Number & Comparable<T>> T atLeast(
+      T value, T minimum, T fallback, String key) {
+    if (value.compareTo(minimum) < 0) {
+      LOG.warn("{}={} is below {}, using the default {}", key, value, minimum, fallback);
+      return fallback;
+    }
+    return value;
+  }
+
+  /** Test seam: the time idle state is measured against. */
+  void setClock(Clock clock) {
+    this.clock = clock;
+  }
+
+  /** Test seam: how many idle state files one upload may remove. */
+  void setStateSweepBudget(int budget) {
+    this.stateSweepBudget = budget;
   }
 
   /**
@@ -117,17 +191,50 @@ public class MutationReportStorageService {
   /**
    * The directory below the storage root that holds every raw state file, as {@code
    * <root>/@mutation-state/<project>/<branch>/<name>} with both segments encoded by {@link
-   * PathSegments#escape}. {@code @} is outside {@link #sanitize}'s output, so no report directory
-   * can be named like it, and report cleanup never reaches a state file.
+   * PathSegments#escape}. {@code @} is outside the alphabet of the legacy report directories and
+   * {@link PathSegments#escape} encodes it, so no project directory can be named like it, and
+   * report cleanup never reaches a state file.
    */
   static final String STATE_ROOT = "@mutation-state";
+
+  /**
+   * The directory below the storage root that holds every report, as {@code
+   * <root>/@mutation-reports/<project>/<branch>/tools/<tool>.json.gz} with project key and branch
+   * encoded by {@link PathSegments#escape}, so two different keys never share a directory. The name
+   * starts with {@code @}, like {@link #STATE_ROOT}, so it can never be a legacy project directory.
+   */
+  static final String REPORT_ROOT = "@mutation-reports";
+
+  /**
+   * A project key or branch whose legacy directory (plugin 1.2.0 and older stored reports under
+   * {@code <root>/<sanitized project>/<sanitized branch>}) provably belongs to it. The legacy
+   * sanitizer replaced every character outside {@code [a-zA-Z0-9._-]} by {@code _}, one for one. A
+   * value made only of {@code [a-zA-Z0-9.-]} kept every character, and its directory name holds no
+   * {@code _}; any other value that sanitized to the same name would have had, at each position, a
+   * character that was kept, so it is the same value. Values containing {@code _} or any replaced
+   * character share their legacy directory with other values ({@code a:b} and {@code a_b}), so
+   * their legacy data is never read, moved or deleted.
+   */
+  private static final Pattern LEGACY_OWNED = Pattern.compile("[a-zA-Z0-9.-]+");
 
   /** What a stored raw state file is: its identity, byte size, SHA-256 (hex) and write time. */
   public record StoredState(
       String projectKey, String branch, String name, long size, String sha256, Instant updatedAt) {}
 
+  /**
+   * A state upload that would take the project above its state quota (files or bytes); nothing of
+   * it was kept.
+   */
+  public static final class StateQuotaException extends StateTooLargeException {
+    private static final long serialVersionUID = 1L;
+
+    public StateQuotaException(String message) {
+      super(message);
+    }
+  }
+
   /** A state upload above {@link #getMaxStateSize()}; nothing of it was kept. */
-  public static final class StateTooLargeException extends IOException {
+  public static class StateTooLargeException extends IOException {
     private static final long serialVersionUID = 1L;
 
     public StateTooLargeException(String message) {
@@ -147,12 +254,18 @@ public class MutationReportStorageService {
    * Stores {@code content} byte for byte as the state {@code name} of the project's branch,
    * replacing only that file. The bytes stream into a temporary file in the same directory and move
    * over the target atomically, so a reader sees the old or the new state, never a mix. Above the
-   * size limit, or when the stream fails, the temporary file is removed and the previous state
-   * stays.
+   * size limit, above the project's quota, or when the stream fails, the temporary file is removed
+   * and the previous state stays.
+   *
+   * <p>Under the project's lock, the project's idle state is swept first (see {@link
+   * #sweepIdleState}), then the quota is checked and the file moved into place, so two parallel
+   * uploads cannot both pass at the boundary. A replacement counts with its new size minus the old
+   * one and never fails on the file count.
    *
    * @throws IllegalArgumentException for an invalid name, or an empty, dot-only or over-long
    *     project key or branch
    * @throws StateTooLargeException when the content exceeds {@link #getMaxStateSize()}
+   * @throws StateQuotaException when the project would exceed its file or byte quota
    */
   public StoredState storeState(String projectKey, String branch, String name, InputStream content)
       throws IOException {
@@ -164,7 +277,16 @@ public class MutationReportStorageService {
     try {
       MessageDigest digest = sha256();
       long size = copyLimited(content, temp, digest);
-      Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+      Path projectDir = dir.getParent();
+      synchronized (stateLock(projectDir)) {
+        insideStateLock(projectDir);
+        sweepIdleState(projectDir, target);
+        StateUsage usage = measureState(projectDir);
+        checkStateQuota(usage, target, size);
+        Files.move(
+            temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        Files.setLastModifiedTime(target, FileTime.from(clock.instant()));
+      }
       LOG.info(
           "Stored mutation state: project={}, branch={}, name={}, size={} bytes",
           dir.getParent().getFileName(),
@@ -189,6 +311,149 @@ public class MutationReportStorageService {
     return Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) ? file : null;
   }
 
+  /**
+   * Deletes the state {@code name} of the project's branch, and the branch and project directories
+   * this empties, under the project's state lock. A link is never followed nor deleted.
+   *
+   * @return false when there is no such state file
+   * @throws IllegalArgumentException for an invalid name, or an empty, dot-only or over-long
+   *     project key or branch
+   */
+  public boolean deleteState(String projectKey, String branch, String name) throws IOException {
+    Path file = statePath(projectKey, branch, name);
+    Path projectDir = file.getParent().getParent();
+    synchronized (stateLock(projectDir)) {
+      if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+        return false;
+      }
+      Files.delete(file);
+      LOG.info(
+          "Deleted mutation state: project={}, branch={}, name={}",
+          projectDir.getFileName(),
+          file.getParent().getFileName(),
+          name);
+      if (removeIfEmpty(file.getParent())) {
+        removeIfEmpty(projectDir);
+      }
+      return true;
+    }
+  }
+
+  private Object stateLock(Path projectDir) {
+    return stateLocks.computeIfAbsent(projectDir, dir -> new Object());
+  }
+
+  /** Removes an empty directory; one that still holds something stays. True iff removed. */
+  private static boolean removeIfEmpty(Path dir) throws IOException {
+    try {
+      Files.delete(dir);
+      return true;
+    } catch (DirectoryNotEmptyException stillUsed) {
+      return false;
+    }
+  }
+
+  /**
+   * Records a download of a state file as use, so the idle sweep keeps it: its modification time
+   * becomes now. The link itself, never its target, is touched.
+   */
+  public void markStateUsed(Path file) throws IOException {
+    Files.getFileAttributeView(file, BasicFileAttributeView.class, LinkOption.NOFOLLOW_LINKS)
+        .setTimes(FileTime.from(clock.instant()), null, null);
+  }
+
+  /** Files and bytes one project's state holds, and the sizes by file. */
+  private record StateUsage(int files, long bytes, Map<Path, Long> sizes) {}
+
+  /**
+   * Removes up to {@link #STATE_SWEEP_BUDGET} of the project's state files that went neither
+   * uploaded nor downloaded for {@code chillcode.mutation.state.idleDays} days or longer (a file
+   * exactly that old goes), and the branch directories this empties. Links are neither followed nor
+   * removed, and neither is {@code inUse}, the file being replaced. A sweep error is logged and
+   * ends the sweep; the upload goes on.
+   */
+  private void sweepIdleState(Path projectDir, Path inUse) {
+    if (stateIdleDays == 0) {
+      return;
+    }
+    long cutoff = clock.millis() - stateIdleDays * DAY_MILLIS;
+    int budget = stateSweepBudget;
+    try {
+      for (Map.Entry<Path, BasicFileAttributes> state : stateFiles(projectDir).entrySet()) {
+        if (budget == 0) {
+          return;
+        }
+        if (!state.getKey().equals(inUse)
+            && state.getValue().lastModifiedTime().toMillis() <= cutoff) {
+          budget--;
+          Files.delete(state.getKey());
+          LOG.info("Removed idle mutation state {}", state.getKey());
+          removeIfEmpty(state.getKey().getParent());
+        }
+      }
+    } catch (IOException e) {
+      LOG.warn("Sweep of idle mutation state in {} stopped: {}", projectDir, e.toString());
+    }
+  }
+
+  /** Files and bytes of the project's state, see {@link #stateFiles}. */
+  private static StateUsage measureState(Path projectDir) throws IOException {
+    Map<Path, Long> sizes = new HashMap<>();
+    long bytes = 0;
+    for (Map.Entry<Path, BasicFileAttributes> state : stateFiles(projectDir).entrySet()) {
+      sizes.put(state.getKey(), state.getValue().size());
+      bytes += state.getValue().size();
+    }
+    return new StateUsage(sizes.size(), bytes, sizes);
+  }
+
+  /**
+   * The project's state files ({@code <project>/<branch>/<name>}), found without following links:
+   * regular files with a valid state name in real branch directories. Temporary files of uploads in
+   * flight and links do not count.
+   */
+  private static Map<Path, BasicFileAttributes> stateFiles(Path projectDir) throws IOException {
+    Map<Path, BasicFileAttributes> files = new TreeMap<>();
+    if (!Files.isDirectory(projectDir, LinkOption.NOFOLLOW_LINKS)) {
+      return files;
+    }
+    try (Stream<Path> branches = Files.list(projectDir)) {
+      for (Path branchDir : branches.toList()) {
+        if (!Files.isDirectory(branchDir, LinkOption.NOFOLLOW_LINKS)) {
+          continue;
+        }
+        try (Stream<Path> entries = Files.list(branchDir)) {
+          for (Path file : entries.toList()) {
+            BasicFileAttributes attributes =
+                Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (attributes.isRegularFile() && isValidStateName(file.getFileName().toString())) {
+              files.put(file, attributes);
+            }
+          }
+        }
+      }
+    }
+    return files;
+  }
+
+  private void checkStateQuota(StateUsage usage, Path target, long size)
+      throws StateQuotaException {
+    Long old = usage.sizes().get(target);
+    if (old == null && usage.files() + 1 > maxStateFiles) {
+      throw new StateQuotaException(
+          "Mutation state of this project would exceed the limit of "
+              + maxStateFiles
+              + " files (chillcode.mutation.state.maxFilesPerProject)");
+    }
+    long after = usage.bytes() - (old == null ? 0 : old) + size;
+    if (after > maxStateBytes) {
+      throw new StateQuotaException(
+          "Mutation state of this project would exceed the limit of "
+              + maxStateBytes
+              + " bytes (chillcode.mutation.state.maxBytesPerProject)");
+    }
+  }
+
   private Path statePath(String projectKey, String branch, String name) {
     if (!isValidStateName(name)) {
       throw new IllegalArgumentException(
@@ -196,8 +461,8 @@ public class MutationReportStorageService {
     }
     return storageRoot
         .resolve(STATE_ROOT)
-        .resolve(stateSegment(projectKey, "project key"))
-        .resolve(stateSegment(branch, "branch"))
+        .resolve(segment(projectKey, "project key"))
+        .resolve(segment(branch, "branch"))
         .resolve(name);
   }
 
@@ -205,7 +470,7 @@ public class MutationReportStorageService {
    * One injectively encoded directory name; empty, dot-only and over-long values are refused with
    * an {@link IllegalArgumentException}, which the web service answers with 400.
    */
-  private static String stateSegment(String value, String what) {
+  private static String segment(String value, String what) {
     if (value == null || value.isEmpty() || value.chars().allMatch(c -> c == '.')) {
       throw new IllegalArgumentException("Invalid " + what);
     }
@@ -258,6 +523,9 @@ public class MutationReportStorageService {
   /** The tool name of a report that names no usable tool. */
   static final String UNKNOWN_TOOL = "unknown";
 
+  /** The tool name of every PIT report (see {@code MutationReportParser}). */
+  private static final String PITEST = "pitest";
+
   /** Per-tool reports of a branch: {@code <root>/<project>/<branch>/tools/<tool>.json.gz}. */
   static final String TOOLS_DIR = "tools";
 
@@ -279,8 +547,38 @@ public class MutationReportStorageService {
    */
   static final int DEFAULT_MAX_TOOLS_PER_BRANCH = 8;
 
-  /** One lock per branch directory: the tool count check and the write happen under it. */
-  private final Map<Path, Object> branchLocks = new ConcurrentHashMap<>();
+  /** The setting of the tool cap, read by the web service and the measure computer alike. */
+  public static final String KEY_MAX_TOOLS_PER_BRANCH = "chillcode.mutation.maxToolsPerBranch";
+
+  /**
+   * The tool cap a setting's text means: a whole number of at least 1, otherwise (logged) the
+   * default; absent or blank is the default. 0 would make every upload 413 and every read empty.
+   */
+  public static int maxToolsPerBranchOf(String value) {
+    if (value == null || value.isBlank()) {
+      return DEFAULT_MAX_TOOLS_PER_BRANCH;
+    }
+    try {
+      return atLeast(
+          Integer.parseInt(value.trim()),
+          1,
+          DEFAULT_MAX_TOOLS_PER_BRANCH,
+          KEY_MAX_TOOLS_PER_BRANCH);
+    } catch (NumberFormatException e) {
+      LOG.warn(
+          "{}={} is no whole number, using the default {}",
+          KEY_MAX_TOOLS_PER_BRANCH,
+          value,
+          DEFAULT_MAX_TOOLS_PER_BRANCH);
+      return DEFAULT_MAX_TOOLS_PER_BRANCH;
+    }
+  }
+
+  /** How many locks the branch directories share, see {@link #lockOf}. */
+  static final int BRANCH_LOCK_STRIPES = 64;
+
+  private final Object[] branchLocks =
+      Stream.generate(Object::new).limit(BRANCH_LOCK_STRIPES).toArray();
 
   /** One tool's stored report of a branch and when the server stored it. */
   public record ToolReport(String tool, NormalizedMutationReport report, Instant updatedAt) {}
@@ -295,7 +593,9 @@ public class MutationReportStorageService {
    * for a mutmut report converted to Stryker JSON), lower case, with characters outside the name
    * alphabet turned into {@code _}. So two tools of one repository, or one tool over two languages,
    * get their own report without any client change. Without a usable tool name it is {@code
-   * unknown}; a language list that would make the name too long is left out.
+   * unknown}; a language list that would make the name too long is left out. A PIT report without
+   * files (a run with no mutation) takes the report's language, {@code pitest-java}, like PIT's
+   * other runs.
    */
   public static String toolKeyOf(NormalizedMutationReport report) {
     String tool = normalized(report.getTool());
@@ -306,13 +606,23 @@ public class MutationReportStorageService {
     for (NormalizedMutationReport.MutationFile file :
         Objects.requireNonNullElse(
             report.getFiles(), List.<NormalizedMutationReport.MutationFile>of())) {
-      String language = normalized(file.getLanguage());
-      if (!language.isEmpty() && !UNKNOWN_TOOL.equals(language)) {
-        languages.add(language);
-      }
+      addLanguage(languages, file.getLanguage());
+    }
+    if (languages.isEmpty() && PITEST.equals(tool)) {
+      // A PIT run without mutations has no file. Every file of a PIT report has the report's
+      // language (Java), so the empty run keeps the name of the runs before it and replaces
+      // their report instead of leaving it beside an empty "pitest" to be aggregated stale.
+      addLanguage(languages, report.getLanguage());
     }
     String key = languages.isEmpty() ? tool : tool + "-" + String.join(".", languages);
     return isValidTool(key) ? key : tool;
+  }
+
+  private static void addLanguage(Set<String> languages, String name) {
+    String language = normalized(name);
+    if (!language.isEmpty() && !UNKNOWN_TOOL.equals(language)) {
+      languages.add(language);
+    }
   }
 
   private static String normalized(String name) {
@@ -338,7 +648,7 @@ public class MutationReportStorageService {
     String key = resolveTool(tool, derived);
     ensureStorageDirectory();
     Path branchDir = branchDir(report.getProject(), report.getBranch());
-    synchronized (branchLocks.computeIfAbsent(branchDir, dir -> new Object())) {
+    synchronized (lockOf(branchDir)) {
       beforeToolLimitCheck(branchDir);
       checkToolLimit(branchDir, key, derived);
       return writeToolReport(report, branchDir, key, derived);
@@ -427,6 +737,11 @@ public class MutationReportStorageService {
     }
   }
 
+  /** Test seam: runs under the project's state lock, before the sweep and the quota check. */
+  void insideStateLock(Path projectDir) {
+    // nothing in production
+  }
+
   /** Test seam: runs under the branch lock, right before the tool count is checked. */
   void beforeToolLimitCheck(Path branchDir) {
     // nothing in production
@@ -457,8 +772,76 @@ public class MutationReportStorageService {
         "Invalid tool name: expected " + TOOL.pattern() + " (1-64 characters)");
   }
 
-  private Path branchDir(String projectKey, String branch) {
-    return storageRoot.resolve(sanitize(projectKey)).resolve(sanitize(branch));
+  /**
+   * Whether the legacy directory named like {@code value} can only be its own, see {@link
+   * #LEGACY_OWNED}.
+   */
+  static boolean ownsLegacyDirectory(String value) {
+    return LEGACY_OWNED.matcher(value).matches();
+  }
+
+  /**
+   * The lock of a branch directory: the tool count check and the write, and a legacy move, happen
+   * under it. A directory always maps to the same one of {@link #BRANCH_LOCK_STRIPES} locks, so the
+   * locks stay bounded however many branch names clients choose; two directories that share a lock
+   * only wait for each other. No code path holds two branch locks at once, so they cannot deadlock.
+   */
+  Object lockOf(Path branchDir) {
+    return branchLocks[Math.floorMod(branchDir.hashCode(), branchLocks.length)];
+  }
+
+  /**
+   * The report directory of a project branch below {@link #REPORT_ROOT}. Every read and write goes
+   * through it, so a legacy directory that provably belongs to the key is moved here on its first
+   * access, see {@link #migrateLegacy}.
+   *
+   * @throws IllegalArgumentException for an empty, dot-only or over-long project key or branch
+   */
+  private Path branchDir(String projectKey, String branch) throws IOException {
+    Path dir =
+        storageRoot
+            .resolve(REPORT_ROOT)
+            .resolve(segment(projectKey, "project key"))
+            .resolve(segment(branch, "branch"));
+    if (ownsLegacyDirectory(projectKey) && ownsLegacyDirectory(branch)) {
+      migrateLegacy(storageRoot.resolve(projectKey).resolve(branch), dir);
+    }
+    return dir;
+  }
+
+  /**
+   * Moves the legacy branch directory of a key that owns it (see {@link #LEGACY_OWNED}) to {@code
+   * dir}, once: one atomic rename under the branch lock, so a crash leaves either the old or the
+   * new directory and the next access finishes the job. Neither a symbolic link nor a directory
+   * below one is moved. When {@code dir} exists already it wins and the legacy directory stays
+   * untouched.
+   */
+  private void migrateLegacy(Path legacy, Path dir) throws IOException {
+    synchronized (lockOf(dir)) {
+      if (Files.exists(dir, LinkOption.NOFOLLOW_LINKS)
+          || !Files.isDirectory(legacy.getParent(), LinkOption.NOFOLLOW_LINKS)
+          || !Files.isDirectory(legacy, LinkOption.NOFOLLOW_LINKS)) {
+        return;
+      }
+      Files.createDirectories(dir.getParent());
+      beforeLegacyMove(legacy, dir);
+      try {
+        Files.move(legacy, dir, StandardCopyOption.ATOMIC_MOVE);
+      } catch (NoSuchFileException movedMeanwhile) {
+        return; // the Compute Engine, another process, moved it first
+      }
+      LOG.info("Moved legacy mutation reports {} to {}", legacy, dir);
+      try {
+        Files.deleteIfExists(legacy.getParent());
+      } catch (DirectoryNotEmptyException otherBranches) {
+        // the project's other legacy branches move on their own first access
+      }
+    }
+  }
+
+  /** Test seam: runs under the branch lock, right before a legacy directory is moved. */
+  void beforeLegacyMove(Path legacy, Path dir) {
+    // nothing in production
   }
 
   /**
@@ -466,7 +849,17 @@ public class MutationReportStorageService {
    * null} when there is none.
    */
   public NormalizedMutationReport loadReport(String projectKey, String branch) throws IOException {
-    List<ToolReport> reports = loadToolReports(projectKey, branch);
+    return loadReport(projectKey, branch, maxToolsPerBranch);
+  }
+
+  /**
+   * The aggregate of the branch's current tool reports, reading at most the newest {@code
+   * maxTools}, or {@code null} when there is none. For the measure computer, which reads the cap
+   * from the analysis settings.
+   */
+  public NormalizedMutationReport loadReport(String projectKey, String branch, int maxTools)
+      throws IOException {
+    List<ToolReport> reports = loadToolReports(projectKey, branch, maxTools);
     if (reports.isEmpty()) {
       return null;
     }
@@ -480,6 +873,11 @@ public class MutationReportStorageService {
    * one is skipped with a warning.
    */
   public List<ToolReport> loadToolReports(String projectKey, String branch) throws IOException {
+    return loadToolReports(projectKey, branch, maxToolsPerBranch);
+  }
+
+  private List<ToolReport> loadToolReports(String projectKey, String branch, int maxTools)
+      throws IOException {
     Path branchDir = branchDir(projectKey, branch);
     Path legacy = branchDir.resolve(FILE_NAME);
     // Only the newest maxToolsPerBranch files are ever deserialized.
@@ -494,7 +892,7 @@ public class MutationReportStorageService {
     candidates.sort(Comparator.comparing(modified::get, Comparator.reverseOrder()));
     Map<String, ToolReport> reports = new TreeMap<>();
     ToolReport legacyReport = null;
-    for (Path file : candidates.subList(0, Math.min(candidates.size(), maxToolsPerBranch))) {
+    for (Path file : candidates.subList(0, Math.min(candidates.size(), maxTools))) {
       NormalizedMutationReport report = readReport(file);
       if (report == null) {
         continue;
@@ -563,7 +961,10 @@ public class MutationReportStorageService {
 
   /** Deletes every tool report of the branch, the legacy one included. */
   public void deleteReport(String projectKey, String branch) throws IOException {
-    Path branchDir = branchDir(projectKey, branch);
+    deleteBranch(branchDir(projectKey, branch));
+  }
+
+  private static void deleteBranch(Path branchDir) throws IOException {
     Files.deleteIfExists(branchDir.resolve(FILE_NAME));
     for (Path file : toolFiles(branchDir.resolve(TOOLS_DIR))) {
       Files.deleteIfExists(file);
@@ -595,20 +996,15 @@ public class MutationReportStorageService {
 
   /**
    * Deletes every report of a pull request branch ({@code pull-<n>} or {@code PR-<n>}) whose newest
-   * tool report is older than the pull request retention. Roots whose name starts with {@code @}
-   * (mutation state, CI handoff) are never entered.
+   * tool report is older than the pull request retention, below {@link #REPORT_ROOT} and in legacy
+   * directories not moved yet. No other root whose name starts with {@code @} (mutation state, CI
+   * handoff) is entered.
    */
   public void cleanupOldPRReports() {
-    if (!Files.isDirectory(storageRoot)) {
-      return;
-    }
     Map<Path, List<Path>> byBranch = new TreeMap<>();
-    try (Stream<Path> paths = Files.walk(storageRoot, REPORT_DEPTH + 1)) {
-      paths
-          .filter(this::isStoredReport)
-          .forEach(
-              path ->
-                  byBranch.computeIfAbsent(branchDirOf(path), d -> new ArrayList<>()).add(path));
+    try {
+      collectReports(storageRoot.resolve(REPORT_ROOT), byBranch);
+      collectReports(storageRoot, byBranch); // legacy directories not moved yet
     } catch (IOException e) {
       LOG.error("Failed to cleanup old PR reports", e);
       return;
@@ -616,12 +1012,28 @@ public class MutationReportStorageService {
     byBranch.forEach(this::checkAndDeleteOldPRReports);
   }
 
+  /** Adds every report file below {@code base} to its branch directory. */
+  private static void collectReports(Path base, Map<Path, List<Path>> byBranch) throws IOException {
+    if (!Files.isDirectory(base)) {
+      return;
+    }
+    try (Stream<Path> paths = Files.walk(base, REPORT_DEPTH + 1)) {
+      paths
+          .filter(path -> isStoredReport(base, path))
+          .forEach(
+              path ->
+                  byBranch
+                      .computeIfAbsent(branchDirOf(base, path), d -> new ArrayList<>())
+                      .add(path));
+    }
+  }
+
   /**
    * A report file: {@code <project>/<branch>/current.json.gz} (legacy) or {@code
-   * <project>/<branch>/tools/<tool>.json.gz}, outside any {@code @} root.
+   * <project>/<branch>/tools/<tool>.json.gz} below {@code base}, outside any {@code @} root.
    */
-  private boolean isStoredReport(Path path) {
-    Path relative = storageRoot.relativize(path);
+  private static boolean isStoredReport(Path base, Path path) {
+    Path relative = base.relativize(path);
     if (relative.getNameCount() < REPORT_DEPTH || relative.getName(0).toString().startsWith("@")) {
       return false;
     }
@@ -632,9 +1044,9 @@ public class MutationReportStorageService {
     return TOOLS_DIR.equals(relative.getName(2).toString()) && isToolFile(path);
   }
 
-  private Path branchDirOf(Path report) {
+  private static Path branchDirOf(Path base, Path report) {
     Path parent = report.getParent();
-    return storageRoot.relativize(parent).getNameCount() == 2 ? parent : parent.getParent();
+    return base.relativize(parent).getNameCount() == 2 ? parent : parent.getParent();
   }
 
   private void checkAndDeleteOldPRReports(Path branchDir, List<Path> reports) {
@@ -650,26 +1062,11 @@ public class MutationReportStorageService {
       }
       long cutoff = System.currentTimeMillis() - (prRetentionDays * DAY_MILLIS);
       if (newest < cutoff) {
-        deleteReport(branchDir.getParent().getFileName().toString(), branch);
+        deleteBranch(branchDir);
         LOG.info("Deleted old PR mutation reports: {}", branchDir);
       }
     } catch (IOException e) {
       LOG.error("Failed to check/delete old PR reports: " + branchDir, e);
     }
-  }
-
-  /**
-   * The one path segment a project key or branch becomes: characters outside SonarQube's key
-   * alphabet turn into {@code _}. A segment made only of dots is refused, because {@code .} and
-   * {@code ..} pass that replacement unchanged and would resolve outside the storage root. The
-   * refusal is an {@link IllegalArgumentException}, which the web service engine answers with 400.
-   */
-  static String sanitize(String input) {
-    if (input == null) return "unknown";
-    String segment = input.replaceAll("[^a-zA-Z0-9._-]", "_");
-    if (segment.isEmpty() || segment.chars().allMatch(c -> c == '.')) {
-      throw new IllegalArgumentException("Invalid project key or branch: " + segment);
-    }
-    return segment;
   }
 }

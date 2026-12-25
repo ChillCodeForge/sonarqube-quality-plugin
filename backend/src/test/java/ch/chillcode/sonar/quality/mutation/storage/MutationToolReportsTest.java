@@ -309,7 +309,11 @@ class MutationToolReportsTest {
         out.write(body.getBytes(StandardCharsets.UTF_8));
       }
     }
-    return file;
+    // Where it lives after the first access moved the branch below @mutation-reports.
+    return root.resolve("@mutation-reports")
+        .resolve(project)
+        .resolve(branch)
+        .resolve(file.getFileName());
   }
 
   @Test
@@ -443,8 +447,8 @@ class MutationToolReportsTest {
   @Test
   void aStaleLegacyReportIsIgnoredToo(@TempDir Path root) throws IOException {
     MutationReportStorageService storage = storage(root, 3);
-    Path legacy = writeLegacy(root, "proj", "main", null);
-    setAge(legacy, 10 * DAY);
+    writeLegacy(root, "proj", "main", null);
+    setAge(root.resolve("proj/main/current.json.gz"), 10 * DAY); // still in the legacy layout
     storage.storeReport(parsed(PIT, "proj", "main"));
 
     assertEquals(4, storage.loadReport("proj", "main").getSummary().getTotal());
@@ -465,7 +469,9 @@ class MutationToolReportsTest {
     assertFalse(Files.exists(pit));
     assertFalse(Files.exists(py));
     assertNull(storage.loadReport("proj", "main"));
-    assertFalse(Files.exists(root.resolve("proj")), "empty directories are removed");
+    assertFalse(Files.exists(root.resolve("proj")), "the legacy directory was moved");
+    assertFalse(
+        Files.exists(root.resolve("@mutation-reports/proj")), "empty directories are removed");
   }
 
   @Test
@@ -532,5 +538,79 @@ class MutationToolReportsTest {
 
     assertTrue(Files.exists(pit));
     assertNotNull(storage.loadReport("proj", "pull-9"));
+  }
+
+  // ---- #100 item 1: an empty PIT run never leaves a stale pitest-java beside it ----
+
+  static final String EMPTY_PIT = "<mutations></mutations>";
+
+  private static List<String> tools(
+      MutationReportStorageService storage, String project, String branch) throws IOException {
+    return storage.loadToolReports(project, branch).stream()
+        .map(MutationReportStorageService.ToolReport::tool)
+        .toList();
+  }
+
+  @Test
+  void anEmptyPitRunReplacesTheReportOfEarlierPitRuns(@TempDir Path root) throws IOException {
+    MutationReportStorageService storage = storage(root, null);
+    storage.storeReport(parsed(PIT, "proj", "main"));
+    storage.storeReport(parsed(STRYKER, "proj", "main"));
+
+    Path stored = storage.storeReport(parsed(EMPTY_PIT, "proj", "main"));
+
+    assertEquals("pitest-java.json.gz", stored.getFileName().toString());
+    assertEquals(List.of("pitest-java", "stryker-typescript"), tools(storage, "proj", "main"));
+    assertEquals(3, storage.loadReport("proj", "main").getSummary().getTotal());
+  }
+
+  /** quality-node names an empty PIT run "pitest" explicitly; the stale pitest-java goes too. */
+  @Test
+  void anEmptyPitRunNamedPitestRemovesTheStalePitestJava(@TempDir Path root) throws IOException {
+    MutationReportStorageService storage = storage(root, null);
+    storage.storeReport(parsed(PIT, "proj", "main"));
+
+    storage.storeReport(parsed(EMPTY_PIT, "proj", "main"), "pitest");
+
+    assertEquals(List.of("pitest"), tools(storage, "proj", "main"));
+    assertEquals(0, storage.loadReport("proj", "main").getSummary().getTotal());
+  }
+
+  /** Storing one tool's report never removes another tool's or another language's report. */
+  @ParameterizedTest
+  @ValueSource(strings = {"", "pitest"})
+  void anEmptyPitRunKeepsEveryOtherToolAndLanguage(String tool, @TempDir Path root)
+      throws IOException {
+    MutationReportStorageService storage = storage(root, null);
+    storage.storeReport(parsed(PIT, "proj", "main"), "pitest-kotlin");
+    storage.storeReport(parsed(PIT, "proj", "main"), "backend");
+    storage.storeReport(parsed(STRYKER, "proj", "main"));
+    storage.storeReport(parsed(MUTMUT_STRYKER, "proj", "main"));
+
+    storage.storeReport(parsed(EMPTY_PIT, "proj", "main"), tool);
+
+    List<String> tools = tools(storage, "proj", "main");
+    assertTrue(
+        tools.containsAll(
+            List.of("pitest-kotlin", "backend", "stryker-typescript", "stryker-python")),
+        tools.toString());
+    assertEquals(4 + 4 + 3 + 2, storage.loadReport("proj", "main").getSummary().getTotal());
+  }
+
+  @Test
+  void onlyAnEmptyPitReportTakesTheReportLanguage() {
+    NormalizedMutationReport emptyPit = new NormalizedMutationReport();
+    emptyPit.setTool("PITest");
+    emptyPit.setLanguage("java");
+    NormalizedMutationReport emptyStryker = new NormalizedMutationReport();
+    emptyStryker.setTool("stryker");
+    emptyStryker.setLanguage("typescript");
+    NormalizedMutationReport unknownLanguage = new NormalizedMutationReport();
+    unknownLanguage.setTool("pitest");
+    unknownLanguage.setLanguage("unknown");
+
+    assertEquals("pitest-java", MutationReportStorageService.toolKeyOf(emptyPit));
+    assertEquals("stryker", MutationReportStorageService.toolKeyOf(emptyStryker));
+    assertEquals("pitest", MutationReportStorageService.toolKeyOf(unknownLanguage));
   }
 }

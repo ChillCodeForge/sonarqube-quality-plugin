@@ -31,11 +31,15 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.sonar.api.config.Configuration;
 
+// Tests with latches and extra threads: a wrong lock fails within the timeout instead of hanging
+// (a separate thread, so a test stuck in a spin or monitor wait is abandoned too).
+@Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class CiHandoffStorageServiceTest {
 
   static final String SHA1 = "0123456789abcdef0123456789abcdef01234567";
@@ -933,6 +937,94 @@ class CiHandoffStorageServiceTest {
     assertEquals(List.of(), temporaryFiles());
   }
 
+  // --- review follow-ups (#93) -------------------------------------------------------------
+
+  @Test
+  void sweepsAtMostOncePerIntervalButNeverServesAnExpiredFile() throws Exception {
+    assertEquals(Duration.ofMinutes(5), CiHandoffStorageService.SWEEP_INTERVAL);
+    storage.store("project", SHA1, "a", in("x"));
+    Instant expiry = T0.plus(Duration.ofHours(48));
+    clock.set(expiry.minus(Duration.ofMinutes(1)));
+    storage.store("project", SHA256, "b", in("y")); // sweeps; "a" is still live
+    Path a = root.resolve("project/" + SHA1 + "/a");
+
+    clock.set(expiry);
+    storage.store("other", SHA1, "c", in("z"));
+
+    assertTrue(Files.exists(a), "an upload within the interval swept again");
+    assertTrue(storage.open("project", SHA1, "a").isEmpty(), "an expired file was served");
+    assertEquals(List.of(), storage.list("project", SHA1));
+    clock.set(expiry.plus(Duration.ofMinutes(4)).minusMillis(1));
+    storage.store("other", SHA1, "d", in("w"));
+    assertTrue(Files.exists(a));
+    clock.set(expiry.plus(Duration.ofMinutes(4)));
+    storage.store("other", SHA1, "e", in("v"));
+    assertFalse(Files.exists(a));
+  }
+
+  @Test
+  void aFailedSweepIsTriedAgainByTheNextUpload() throws Exception {
+    HookedStorage hooked = new HookedStorage(root, clock);
+    Files.createDirectories(root);
+    hooked.unreadable = root;
+
+    InputStream first = in("x");
+    InputStream second = in("x");
+    assertThrows(IOException.class, () -> hooked.store("project", SHA1, "a", first));
+    assertThrows(IOException.class, () -> hooked.store("project", SHA1, "a", second));
+
+    hooked.unreadable = null;
+    hooked.store("project", SHA1, "a", in("x"));
+    assertEquals(1, hooked.list("project", SHA1).size());
+  }
+
+  @Test
+  void createsTheTemporaryFileWhileHoldingTheLock() throws Exception {
+    HookedStorage hooked = new HookedStorage(root, clock);
+
+    hooked.store("project", SHA1, "a", in("x"));
+
+    assertEquals(List.of(true), hooked.temporaryFileUnderLock);
+    assertFalse(hooked.holdsLock(), "the lock is released after the upload");
+  }
+
+  @Test
+  void neverReadsASidecarThatIsASymlink() throws Exception {
+    Path forged = temp.resolve("outside-meta").resolve("forged.meta");
+    Files.createDirectories(forged.getParent());
+    String sidecar = "{\"sha256\":\"forged\",\"size\":1,\"uploadedAt\":" + T0.toEpochMilli() + "}";
+    Files.writeString(forged, sidecar);
+    Path dir = root.resolve("project").resolve(SHA1);
+    Files.createDirectories(dir);
+    Files.writeString(dir.resolve("a"), "x");
+    Files.createSymbolicLink(dir.resolve(".a.meta"), forged);
+
+    assertTrue(storage.open("project", SHA1, "a").isEmpty(), "download followed a linked sidecar");
+    assertEquals(List.of(), storage.list("project", SHA1));
+    storage.sweepExpired();
+    assertEquals(sidecar, Files.readString(forged));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"p1/" + SHA1, "p1"})
+  void aDirectoryThatCannotBeRemovedConsumesSweepBudget(String undeletable) throws Exception {
+    HookedStorage hooked = new HookedStorage(root, clock);
+    hooked.store("p1", SHA1, "a", in("x"));
+    hooked.store("p2", SHA1, "a", in("x"));
+    clock.set(T0.plus(Duration.ofDays(3)));
+    hooked.undeletable = root.resolve(undeletable);
+
+    assertEquals(2, hooked.sweepExpired(2));
+
+    assertFalse(Files.exists(root.resolve("p1/" + SHA1 + "/a")));
+    assertTrue(
+        Files.exists(root.resolve("p2/" + SHA1 + "/a")),
+        "the failed removal spent the rest of the budget");
+    hooked.undeletable = null;
+    assertEquals(1, hooked.sweepExpired(2));
+    assertEquals(List.of(), listRecursively(root));
+  }
+
   static void joinQuietly(Thread thread) {
     try {
       thread.join(10_000);
@@ -976,6 +1068,8 @@ class CiHandoffStorageServiceTest {
   /** Storage with seams for directory listing failures and a hook after directory creation. */
   static final class HookedStorage extends CiHandoffStorageService {
     Path unreadable;
+    Path undeletable;
+    final List<Boolean> temporaryFileUnderLock = new java.util.ArrayList<>();
     Runnable afterDirectories = () -> {};
     Runnable afterPrepare = () -> {};
     boolean trustEveryEntry;
@@ -991,6 +1085,20 @@ class CiHandoffStorageServiceTest {
         throw new java.nio.file.AccessDeniedException(dir.toString());
       }
       return super.children(dir);
+    }
+
+    @Override
+    void deleteDirectory(Path dir) throws IOException {
+      if (dir.equals(undeletable)) {
+        throw new java.nio.file.AccessDeniedException(dir.toString());
+      }
+      super.deleteDirectory(dir);
+    }
+
+    @Override
+    void createTemporaryFile(Path dataTmp) throws IOException {
+      temporaryFileUnderLock.add(holdsLock());
+      super.createTemporaryFile(dataTmp);
     }
 
     @Override

@@ -1,6 +1,7 @@
 package ch.chillcode.sonar.quality.mutation.parser;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -97,6 +98,34 @@ class MutationReportAggregatorTest {
     assertEquals("java", merged.getLanguage());
     assertEquals(1, first.getFiles().get(0).getMutants().size(), "inputs stay unchanged");
     assertEquals(3, aggregate.getMutants().size());
+  }
+
+  /** #96: the merged row's language does not depend on which tool's report comes first. */
+  @Test
+  void givesAMergedFileTheSameLanguageInEveryOrder() {
+    NormalizedMutationReport typescript =
+        ReportAssembler.assemble("stryker", "typescript", List.of(mutant("KILLED")));
+    NormalizedMutationReport javascript =
+        ReportAssembler.assemble("other", "javascript", List.of(mutant("SURVIVED")));
+    NormalizedMutationReport unnamed =
+        ReportAssembler.assemble("third", null, List.of(mutant("KILLED")));
+
+    for (List<NormalizedMutationReport> order :
+        List.of(
+            List.of(typescript, javascript, unnamed),
+            List.of(unnamed, javascript, typescript),
+            List.of(javascript, unnamed, typescript))) {
+      NormalizedMutationReport.MutationFile merged =
+          MutationReportAggregator.aggregate(order).getFiles().get(0);
+      assertEquals("javascript", merged.getLanguage());
+    }
+    NormalizedMutationReport blank =
+        ReportAssembler.assemble("fourth", "", List.of(mutant("KILLED")));
+    assertNull(
+        MutationReportAggregator.aggregate(List.of(blank, unnamed))
+            .getFiles()
+            .get(0)
+            .getLanguage());
   }
 
   private static MutationMutant other(String status) {

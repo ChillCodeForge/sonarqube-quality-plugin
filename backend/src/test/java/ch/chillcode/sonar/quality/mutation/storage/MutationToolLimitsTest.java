@@ -6,6 +6,8 @@ import static ch.chillcode.sonar.quality.mutation.storage.MutationToolReportsTes
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -25,10 +27,16 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.sonar.api.config.Configuration;
 
 /** Review 836 on PR #95: tool cap, legacy replacement by explicit tools, case, test gaps. */
+// Tests with latches and extra threads: a wrong lock fails within the timeout instead of hanging
+// (a separate thread, so a test stuck in a spin or monitor wait is abandoned too).
+@Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class MutationToolLimitsTest {
 
   private static final long DAY = 86_400_000L;
@@ -79,8 +87,8 @@ class MutationToolLimitsTest {
 
     assertTrue(refused.getMessage().contains("8"), refused.getMessage());
     assertEquals(8, tools(storage, "main").size());
-    assertFalse(Files.exists(root.resolve("proj/main/tools/t9.json.gz")));
-    try (var entries = Files.list(root.resolve("proj/main/tools"))) {
+    assertFalse(Files.exists(root.resolve("@mutation-reports/proj/main/tools/t9.json.gz")));
+    try (var entries = Files.list(root.resolve("@mutation-reports/proj/main/tools"))) {
       assertEquals(8, entries.count(), "no temporary file is left behind");
     }
   }
@@ -217,6 +225,156 @@ class MutationToolLimitsTest {
         () -> storage.storeReport(third, "c"));
   }
 
+  // ---- #96: invalid caps, lowered caps and the remaining cap-counting gaps ----
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, -1})
+  void anInvalidCapFallsBackToTheDefault(int cap, @TempDir Path root) throws IOException {
+    MutationReportStorageService storage = new MutationReportStorageService(config(root, cap));
+    for (int i = 1; i <= 8; i++) {
+      storage.storeReport(parsed(STRYKER, "proj", "main"), "t" + i);
+    }
+    NormalizedMutationReport ninth = parsed(STRYKER, "proj", "main");
+
+    assertThrows(
+        MutationReportStorageService.ToolLimitException.class,
+        () -> storage.storeReport(ninth, "t9"));
+    assertEquals(8, tools(storage, "main").size());
+  }
+
+  @Test
+  void readsTheCapFromASettingsText() {
+    assertEquals(3, MutationReportStorageService.maxToolsPerBranchOf("3"));
+    assertEquals(3, MutationReportStorageService.maxToolsPerBranchOf(" 3 "));
+    assertEquals(1, MutationReportStorageService.maxToolsPerBranchOf("1"));
+    for (String invalid : new String[] {null, "", " ", "0", "-2", "eight", "9999999999"}) {
+      assertEquals(8, MutationReportStorageService.maxToolsPerBranchOf(invalid), invalid);
+    }
+  }
+
+  @Test
+  void aReplacementIsAllowedAfterAnAdminLoweredTheCap(@TempDir Path root) throws IOException {
+    MutationReportStorageService wide = storage(root);
+    for (int i = 1; i <= 3; i++) {
+      wide.storeReport(parsed(STRYKER, "proj", "main"), "t" + i);
+    }
+    MutationReportStorageService narrow = new MutationReportStorageService(config(root, 2));
+
+    narrow.storeReport(parsed(PIT, "proj", "main"), "t1");
+
+    NormalizedMutationReport fourth = parsed(STRYKER, "proj", "main");
+    assertThrows(
+        MutationReportStorageService.ToolLimitException.class,
+        () -> narrow.storeReport(fourth, "t4"));
+    assertEquals(3, tools(wide, "main").size());
+  }
+
+  @Test
+  void anExplicitNameAtTheCapReplacesALegacyReportOfItsDerivedKind(@TempDir Path root)
+      throws IOException {
+    MutationReportStorageService storage = storage(root);
+    Path legacy = writeLegacy(root, "main"); // a Stryker report: stryker-typescript
+    for (int i = 1; i <= 7; i++) {
+      storage.storeReport(parsed(PIT, "proj", "main"), "t" + i);
+    }
+
+    storage.storeReport(parsed(STRYKER, "proj", "main"), "frontend");
+
+    assertFalse(Files.exists(legacy));
+    assertEquals(8, tools(storage, "main").size());
+  }
+
+  @Test
+  void anExplicitNameAtTheCapReplacesALegacyReportOfItsOwnName(@TempDir Path root)
+      throws IOException {
+    MutationReportStorageService storage = storage(root);
+    Path legacy = writeLegacy(root, "main"); // a Stryker report: stryker-typescript
+    for (int i = 1; i <= 7; i++) {
+      storage.storeReport(parsed(PIT, "proj", "main"), "t" + i);
+    }
+
+    storage.storeReport(parsed(PIT, "proj", "main"), "stryker-typescript");
+
+    assertFalse(Files.exists(legacy));
+    assertEquals(8, tools(storage, "main").size());
+  }
+
+  @Test
+  void aSymlinkedLegacyReportTakesNoSlot(@TempDir Path root, @TempDir Path outside)
+      throws IOException {
+    MutationReportStorageService storage = storage(root);
+    for (int i = 1; i <= 7; i++) {
+      storage.storeReport(parsed(PIT, "proj", "main"), "t" + i);
+    }
+    Path foreign = outside.resolve("current.json.gz");
+    try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(foreign))) {
+      MAPPER.writeValue(out, parsed(STRYKER, "proj", "main"));
+    }
+    Path link = root.resolve("@mutation-reports/proj/main/current.json.gz");
+    Files.createSymbolicLink(link, foreign);
+
+    storage.storeReport(parsed(PIT, "proj", "main"), "t8");
+
+    assertEquals(8, tools(storage, "main").size());
+    assertTrue(Files.isSymbolicLink(link));
+  }
+
+  @Test
+  void theBranchLocksStayBoundedAndStable(@TempDir Path root) {
+    MutationReportStorageService storage = storage(root);
+    java.util.Set<Object> locks =
+        java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    for (int i = 0; i < 10_000; i++) {
+      Path branchDir = root.resolve("@mutation-reports/proj/b" + i);
+      Object lock = storage.lockOf(branchDir);
+      locks.add(lock);
+      assertSame(lock, storage.lockOf(Path.of(branchDir.toString())), "unstable lock");
+    }
+
+    assertEquals(MutationReportStorageService.BRANCH_LOCK_STRIPES, locks.size());
+    assertEquals(64, MutationReportStorageService.BRANCH_LOCK_STRIPES);
+  }
+
+  /** Two branches that share a stripe only wait for each other: both stores finish. */
+  @Test
+  void branchesSharingALockBothStore(@TempDir Path root) throws Exception {
+    MutationReportStorageService storage = storage(root);
+    Path main = root.resolve("@mutation-reports/proj/main");
+    String other = null;
+    for (int i = 0; other == null && i < 10_000; i++) {
+      if (storage.lockOf(root.resolve("@mutation-reports/proj/b" + i)) == storage.lockOf(main)) {
+        other = "b" + i;
+      }
+    }
+    assertNotNull(other, "no branch shares the lock of main");
+    String sharing = other;
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    Thread thread;
+    synchronized (storage.lockOf(main)) {
+      thread =
+          new Thread(
+              () -> {
+                try {
+                  storage.storeReport(parsed(PIT, "proj", sharing));
+                } catch (IOException | RuntimeException e) {
+                  failure.set(e);
+                }
+              });
+      thread.start();
+      while (thread.getState() != Thread.State.BLOCKED
+          && thread.getState() != Thread.State.TERMINATED) {
+        Thread.onSpinWait();
+      }
+      assertEquals(Thread.State.BLOCKED, thread.getState(), "a shared stripe was not taken");
+    }
+    thread.join(10_000);
+    storage.storeReport(parsed(PIT, "proj", "main"));
+
+    assertNull(failure.get());
+    assertEquals(List.of("pitest-java"), tools(storage, sharing));
+    assertEquals(List.of("pitest-java"), tools(storage, "main"));
+  }
+
   /**
    * The count is re-checked under the branch lock: a second store that starts while the first is
    * between its check and its write must wait, so two stores at 7 tools never make 9.
@@ -285,13 +443,17 @@ class MutationToolLimitsTest {
   private static final ObjectMapper MAPPER =
       new ObjectMapper().registerModule(new JavaTimeModule());
 
+  /**
+   * Writes a legacy report (plugin 1.1.0 and older, legacy directory layout) and returns where it
+   * lives after the first access has moved the branch below {@code @mutation-reports}.
+   */
   private static Path writeLegacy(Path root, String branch) throws IOException {
     Path file = root.resolve("proj").resolve(branch).resolve("current.json.gz");
     Files.createDirectories(file.getParent());
     try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(file))) {
       MAPPER.writeValue(out, parsed(STRYKER, "proj", branch));
     }
-    return file;
+    return root.resolve("@mutation-reports/proj").resolve(branch).resolve("current.json.gz");
   }
 
   @Test
@@ -380,7 +542,7 @@ class MutationToolLimitsTest {
       throws IOException {
     Path tool = storage.storeReport(parsed(PIT, "proj", branch));
     setAge(tool, 30 * DAY);
-    Path decoyPath = root.resolve("proj").resolve(branch).resolve(decoy);
+    Path decoyPath = root.resolve("@mutation-reports/proj").resolve(branch).resolve(decoy);
     Files.createDirectories(decoyPath.getParent());
     if (decoy.endsWith("/")) {
       Files.createDirectories(decoyPath);
@@ -403,13 +565,13 @@ class MutationToolLimitsTest {
     for (Path tool : List.of(other, badName, dirName, legacyDir)) {
       assertFalse(Files.exists(tool), tool.toString());
     }
-    assertTrue(Files.exists(root.resolve("proj/pull-1/other/x.json.gz")));
-    assertTrue(Files.exists(root.resolve("proj/pull-2/tools/_x.json.gz")));
+    assertTrue(Files.exists(root.resolve("@mutation-reports/proj/pull-1/other/x.json.gz")));
+    assertTrue(Files.exists(root.resolve("@mutation-reports/proj/pull-2/tools/_x.json.gz")));
   }
 
   /**
-   * Without the {@code @} guard, the old file under {@code @ci-handoff} would make the cleanup
-   * delete {@code _ci-handoff/pull-3}, the directory {@code sanitize("@ci-handoff")} names.
+   * Without the {@code @} guard, the walk over legacy directories would take {@code @ci-handoff}
+   * for a project and delete its old {@code pull-3} file.
    */
   @Test
   void pullRequestCleanupNeverActsOnAnAtRoot(@TempDir Path root) throws IOException {
