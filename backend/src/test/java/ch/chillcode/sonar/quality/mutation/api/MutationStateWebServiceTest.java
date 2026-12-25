@@ -290,6 +290,23 @@ class MutationStateWebServiceTest {
     assertEquals(List.of(), storedFiles());
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"a\uD800", "\uDC00", "x\uD83D"})
+  void refusesABranchWithALoneSurrogateWithBadRequest(String branch) throws Exception {
+    MutationReportStorageService storage = storage(1024);
+    assertEquals(
+        200,
+        statusOf(upload(storage, branch.replaceAll("\\p{Cs}", "?"), "s.json", "x".getBytes())));
+    List<Path> before = storedFiles();
+
+    RecordingResponse up = upload(storage, branch, "s.json", "y".getBytes());
+
+    assertEquals(400, up.status());
+    assertTrue(up.body().startsWith("Bad Request: "), up.body());
+    assertEquals(400, download(storage, branch, "s.json").status());
+    assertEquals(before, storedFiles());
+  }
+
   @Test
   void keepsATraversalBranchInsideTheProjectDirectory() throws Exception {
     MutationReportStorageService storage = storage(1024);

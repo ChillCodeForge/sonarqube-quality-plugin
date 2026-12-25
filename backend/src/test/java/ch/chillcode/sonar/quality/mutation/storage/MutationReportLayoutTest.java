@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -197,6 +198,25 @@ class MutationReportLayoutTest {
     Path stored = storage().storeReport(report("a:b", "feature/x", 1), "stryker");
 
     assertEquals(root.resolve("@mutation-reports/a_3ab/feature_2fx/tools/stryker.json.gz"), stored);
+  }
+
+  /** Java writes a lone surrogate as "?", so the value would otherwise share "a?"'s directory. */
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {"a\uD800|main", "proj|a\uDC00", "proj|x\uD83D"})
+  void refusesALoneSurrogateInProjectKeyOrBranch(String project, String branch) throws IOException {
+    MutationReportStorageService storage = storage();
+    storage.storeReport(report("a?", "main", 1));
+    storage.storeReport(report("proj", "a?", 1));
+    storage.storeReport(report("proj", "x?", 1));
+    Map<String, byte[]> before = filesBelow(root);
+
+    assertThrows(
+        IllegalArgumentException.class, () -> storage.storeReport(report(project, branch, 2)));
+    assertThrows(IllegalArgumentException.class, () -> storage.loadToolReports(project, branch));
+    assertThrows(IllegalArgumentException.class, () -> storage.deleteReport(project, branch));
+    assertSameFiles(before, filesBelow(root));
   }
 
   @ParameterizedTest
