@@ -570,8 +570,16 @@ public class MutationReportStorageService {
     }
   }
 
-  /** One lock per branch directory: the tool count check and the write happen under it. */
-  private final Map<Path, Object> branchLocks = new ConcurrentHashMap<>();
+  /** How many locks the branch directories share, see {@link #lockOf}. */
+  static final int BRANCH_LOCK_STRIPES = 64;
+
+  private final Object[] branchLocks = new Object[BRANCH_LOCK_STRIPES];
+
+  {
+    for (int i = 0; i < branchLocks.length; i++) {
+      branchLocks[i] = new Object();
+    }
+  }
 
   /** One tool's stored report of a branch and when the server stored it. */
   public record ToolReport(String tool, NormalizedMutationReport report, Instant updatedAt) {}
@@ -756,8 +764,14 @@ public class MutationReportStorageService {
     return LEGACY_OWNED.matcher(value).matches();
   }
 
-  private Object lockOf(Path branchDir) {
-    return branchLocks.computeIfAbsent(branchDir, dir -> new Object());
+  /**
+   * The lock of a branch directory: the tool count check and the write, and a legacy move, happen
+   * under it. A directory always maps to the same one of {@link #BRANCH_LOCK_STRIPES} locks, so the
+   * locks stay bounded however many branch names clients choose; two directories that share a lock
+   * only wait for each other. No code path holds two branch locks at once, so they cannot deadlock.
+   */
+  Object lockOf(Path branchDir) {
+    return branchLocks[Math.floorMod(branchDir.hashCode(), branchLocks.length)];
   }
 
   /**

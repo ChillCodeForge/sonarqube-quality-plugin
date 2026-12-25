@@ -6,6 +6,8 @@ import static ch.chillcode.sonar.quality.mutation.storage.MutationToolReportsTes
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -311,6 +313,62 @@ class MutationToolLimitsTest {
 
     assertEquals(8, tools(storage, "main").size());
     assertTrue(Files.isSymbolicLink(link));
+  }
+
+  @Test
+  void theBranchLocksStayBoundedAndStable(@TempDir Path root) {
+    MutationReportStorageService storage = storage(root);
+    java.util.Set<Object> locks =
+        java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    for (int i = 0; i < 10_000; i++) {
+      Path branchDir = root.resolve("@mutation-reports/proj/b" + i);
+      Object lock = storage.lockOf(branchDir);
+      locks.add(lock);
+      assertSame(lock, storage.lockOf(Path.of(branchDir.toString())), "unstable lock");
+    }
+
+    assertEquals(MutationReportStorageService.BRANCH_LOCK_STRIPES, locks.size());
+    assertEquals(64, MutationReportStorageService.BRANCH_LOCK_STRIPES);
+  }
+
+  /** Two branches that share a stripe only wait for each other: both stores finish. */
+  @Test
+  void branchesSharingALockBothStore(@TempDir Path root) throws Exception {
+    MutationReportStorageService storage = storage(root);
+    Path main = root.resolve("@mutation-reports/proj/main");
+    String other = null;
+    for (int i = 0; other == null && i < 10_000; i++) {
+      if (storage.lockOf(root.resolve("@mutation-reports/proj/b" + i)) == storage.lockOf(main)) {
+        other = "b" + i;
+      }
+    }
+    assertNotNull(other, "no branch shares the lock of main");
+    String sharing = other;
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    Thread thread;
+    synchronized (storage.lockOf(main)) {
+      thread =
+          new Thread(
+              () -> {
+                try {
+                  storage.storeReport(parsed(PIT, "proj", sharing));
+                } catch (Throwable e) {
+                  failure.set(e);
+                }
+              });
+      thread.start();
+      while (thread.getState() != Thread.State.BLOCKED
+          && thread.getState() != Thread.State.TERMINATED) {
+        Thread.onSpinWait();
+      }
+      assertEquals(Thread.State.BLOCKED, thread.getState(), "a shared stripe was not taken");
+    }
+    thread.join(10_000);
+    storage.storeReport(parsed(PIT, "proj", "main"));
+
+    assertNull(failure.get());
+    assertEquals(List.of("pitest-java"), tools(storage, sharing));
+    assertEquals(List.of("pitest-java"), tools(storage, "main"));
   }
 
   /**
