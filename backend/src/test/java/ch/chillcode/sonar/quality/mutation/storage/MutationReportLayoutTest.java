@@ -212,8 +212,8 @@ class MutationReportLayoutTest {
     storage.storeReport(report("proj", "x?", 1));
     Map<String, byte[]> before = filesBelow(root);
 
-    assertThrows(
-        IllegalArgumentException.class, () -> storage.storeReport(report(project, branch, 2)));
+    NormalizedMutationReport refused = report(project, branch, 2);
+    assertThrows(IllegalArgumentException.class, () -> storage.storeReport(refused));
     assertThrows(IllegalArgumentException.class, () -> storage.loadToolReports(project, branch));
     assertThrows(IllegalArgumentException.class, () -> storage.deleteReport(project, branch));
     assertSameFiles(before, filesBelow(root));

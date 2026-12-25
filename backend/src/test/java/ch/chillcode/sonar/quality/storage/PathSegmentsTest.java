@@ -78,13 +78,15 @@ class PathSegmentsTest {
   /** The inverse of {@link PathSegments#escape}. */
   private static String decode(String segment) {
     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-    for (int i = 0; i < segment.length(); i++) {
+    int i = 0;
+    while (i < segment.length()) {
       char c = segment.charAt(i);
       if (c == '_') {
         bytes.write(Integer.parseInt(segment.substring(i + 1, i + 3), 16));
-        i += 2;
+        i += 3;
       } else {
         bytes.write(c);
+        i++;
       }
     }
     return bytes.toString(StandardCharsets.UTF_8);

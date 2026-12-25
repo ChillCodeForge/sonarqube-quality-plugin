@@ -352,7 +352,7 @@ class MutationToolLimitsTest {
               () -> {
                 try {
                   storage.storeReport(parsed(PIT, "proj", sharing));
-                } catch (Throwable e) {
+                } catch (IOException | RuntimeException e) {
                   failure.set(e);
                 }
               });

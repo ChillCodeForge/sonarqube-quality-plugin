@@ -576,13 +576,8 @@ public class MutationReportStorageService {
   /** How many locks the branch directories share, see {@link #lockOf}. */
   static final int BRANCH_LOCK_STRIPES = 64;
 
-  private final Object[] branchLocks = new Object[BRANCH_LOCK_STRIPES];
-
-  {
-    for (int i = 0; i < branchLocks.length; i++) {
-      branchLocks[i] = new Object();
-    }
-  }
+  private final Object[] branchLocks =
+      Stream.generate(Object::new).limit(BRANCH_LOCK_STRIPES).toArray();
 
   /** One tool's stored report of a branch and when the server stored it. */
   public record ToolReport(String tool, NormalizedMutationReport report, Instant updatedAt) {}

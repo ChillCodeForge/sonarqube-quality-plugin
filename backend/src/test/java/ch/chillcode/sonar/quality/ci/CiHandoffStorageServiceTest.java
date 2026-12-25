@@ -964,8 +964,10 @@ class CiHandoffStorageServiceTest {
     Files.createDirectories(root);
     hooked.unreadable = root;
 
-    assertThrows(IOException.class, () -> hooked.store("project", SHA1, "a", in("x")));
-    assertThrows(IOException.class, () -> hooked.store("project", SHA1, "a", in("x")));
+    InputStream first = in("x");
+    InputStream second = in("x");
+    assertThrows(IOException.class, () -> hooked.store("project", SHA1, "a", first));
+    assertThrows(IOException.class, () -> hooked.store("project", SHA1, "a", second));
 
     hooked.unreadable = null;
     hooked.store("project", SHA1, "a", in("x"));
