@@ -295,9 +295,44 @@ steps:
         BUNDLE=/shared/sonar-v1
         rm -rf "$${BUNDLE}"
         mkdir -m 700 "$${BUNDLE}"
+        # Artifact Keeper answers bursts of anonymous reads with 429 (main build 1290). curl itself
+        # retries timeouts, refused connections and HTTP 408, 429, 500, 502, 503 and 504. Without
+        # --retry-delay it backs off 1, 2, 4 ... 32 s (63 s) and honours Retry-After; it gives up
+        # when the wait does not fit into --retry-max-time 90 (measured with curl 7.88.1: exit 22,
+        # no file). 401, 403 and 404 are not retried. The loop only adds what curl does not retry, a
+        # cut-off or reset transfer (18, 52, 55, 56), and only in the first 20 s of a file. Every
+        # attempt writes a .part file that only a complete download moves into place, and DEADLINE
+        # caps the whole download at 300 s plus the file in progress (under 2.5 minutes at most).
+        DEADLINE=$(( $$(date +%s) + 300 ))
         fetch() {
-          curl --fail --silent --show-error --proto '=https' --max-redirs 0 \
-            -o "$${BUNDLE}/$$1" "$${SONAR_BUNDLE_REPO}/$${VERSION}/$$1"
+          if [ "$$(date +%s)" -ge "$${DEADLINE}" ]; then
+            echo "The sonar-v1 bundle download took longer than 300 s, stopped before $$1" >&2
+            exit 1
+          fi
+          limit=$(( $$(date +%s) + 20 ))
+          for attempt in 1 2 3; do
+            rm -f "$${BUNDLE}/$$1.part"
+            rc=0
+            curl --fail --silent --show-error --proto '=https' --max-redirs 0 --max-time 30 --retry 6 --retry-max-time 90 --retry-connrefused -o "$${BUNDLE}/$$1.part" "$${SONAR_BUNDLE_REPO}/$${VERSION}/$$1" || rc=$$?
+            if [ "$$rc" -eq 0 ] && [ -f "$${BUNDLE}/$$1.part" ]; then
+              mv "$${BUNDLE}/$$1.part" "$${BUNDLE}/$$1"
+              return 0
+            fi
+            rm -f "$${BUNDLE}/$$1.part"
+            if [ "$$rc" -eq 0 ]; then
+              echo "Could not download $$1: curl exited 0 but wrote no file (Retry-After longer than the retry window)" >&2
+              exit 1
+            fi
+            case "$$rc" in
+              18|52|55|56)
+                [ "$$(date +%s)" -lt "$$limit" ] || break
+                echo "Download of $$1: curl exit $$rc, attempt $$attempt of 3" >&2
+                sleep 2 ;;
+              *) break ;;
+            esac
+          done
+          echo "Could not download $$1 of the sonar-v1 bundle $${VERSION} (curl exit $$rc, see the curl error above)" >&2
+          exit 1
         }
         fetch SHA256SUMS
         echo "$${SONAR_BUNDLE_SUMS_SHA256}  $${BUNDLE}/SHA256SUMS" | sha256sum -c -
