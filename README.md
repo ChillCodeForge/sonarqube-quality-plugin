@@ -325,6 +325,9 @@ The analysis publishes `mutation_score` (percent), the counts `mutation_total`, 
 (cd backend && mvn verify)
 python3 scripts/tests/test_normalize_mutation_report.py
 bash -n scripts/normalize-mutation-report.sh scripts/upload-mutation-report.sh
+python3 scripts/tests/test_check_jacoco_full_coverage.py
+# after mvn verify; a pull request must leave no line or branch of the backend uncovered
+python3 scripts/check_jacoco_full_coverage.py backend/target/site/jacoco/jacoco.xml
 ```
 
 ## Repository layout
