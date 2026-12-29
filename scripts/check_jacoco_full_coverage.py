@@ -40,6 +40,11 @@ def find_gaps(path: Path) -> list[str]:
     # A report without line data proves nothing, so it must not pass.
     if not checked or checked != sum(1 for _ in root.iter("line")):
         raise ValueError("report has no line data, or <line> elements outside a package source file")
+    # The totals also cover classes JaCoCo could not attribute to a source line.
+    for counter in root.findall("counter"):
+        kind, missed_total = counter.get("type"), counter.get("missed")
+        if kind in ("LINE", "BRANCH") and missed_total != "0":
+            gaps.append(f"report total: {missed_total} missed {kind}")
     return gaps
 
 
@@ -49,13 +54,13 @@ def main(argv: list[str]) -> int:
         return 2
     try:
         gaps = find_gaps(Path(argv[0]))
-    except (OSError, ET.ParseError, ValueError) as problem:
+    except (OSError, LookupError, ET.ParseError, ValueError) as problem:
         print(f"error: cannot check {argv[0]}: {problem}", file=sys.stderr)
         return 2
     for gap in gaps:
         print(gap)
     if gaps:
-        print(f"{len(gaps)} line(s) with uncovered code or branches")
+        print(f"{len(gaps)} coverage gap(s)")
         return 1
     print("every line and branch is covered")
     return 0

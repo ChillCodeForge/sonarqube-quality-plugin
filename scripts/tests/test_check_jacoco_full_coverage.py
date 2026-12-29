@@ -73,12 +73,24 @@ class JacocoFullCoverageTest(unittest.TestCase):
         self.assertIn("p/A.java:1: uncovered line", output)
         self.assertIn("p/B.java:2: uncovered line, uncovered branch", output)
 
+    def test_missed_totals_without_a_matching_line_fail(self) -> None:
+        for kind in ("LINE", "BRANCH"):
+            with self.subTest(kind):
+                content = report(COVERED).replace(
+                    "</report>", f'<counter type="{kind}" missed="9" covered="1"/></report>'
+                )
+                status, output = self.run_checker(content)
+                self.assertEqual(1, status, output)
+                self.assertIn(f"report total: 9 missed {kind}", output)
+
     def test_unreadable_or_untrustworthy_reports_are_errors_not_results(self) -> None:
         cases = {
             "missing file": None,
             "empty file": "",
             "truncated XML": report(COVERED)[:-20],
-            "not a JaCoCo report": "<coverage/>",
+            "unknown encoding": '<?xml version="1.0" encoding="bogus"?><report/>',
+            "not a JaCoCo report": report(COVERED).replace("report", "coverage"),
+            "stray line beside valid ones": report(COVERED).replace("</report>", f"{COVERED}</report>"),
             "no line data": report(),
             "line outside a source file": f'<report name="r">{COVERED}</report>',
             "attribute absent": report('<line nr="1" mi="0" ci="1" mb="0"/>'),
