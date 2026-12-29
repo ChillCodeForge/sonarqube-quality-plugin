@@ -73,6 +73,15 @@ class JacocoFullCoverageTest(unittest.TestCase):
         self.assertIn("p/A.java:1: uncovered line", output)
         self.assertIn("p/B.java:2: uncovered line, uncovered branch", output)
 
+    def test_zero_and_instruction_totals_pass(self) -> None:
+        totals = (
+            '<counter type="INSTRUCTION" missed="2" covered="9"/>'
+            '<counter type="LINE" missed="0" covered="1"/>'
+            '<counter type="BRANCH" missed="0" covered="2"/>'
+        )
+        status, output = self.run_checker(report(COVERED).replace("</report>", f"{totals}</report>"))
+        self.assertEqual(0, status, output)
+
     def test_missed_totals_without_a_matching_line_fail(self) -> None:
         for kind in ("LINE", "BRANCH"):
             with self.subTest(kind):
