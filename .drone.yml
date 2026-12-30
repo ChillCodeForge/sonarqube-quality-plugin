@@ -252,7 +252,7 @@ steps:
         python3 -m py_compile scripts/mutmut_to_stryker.py
         bash -n scripts/normalize-mutation-report.sh scripts/upload-mutation-report.sh
         sh -n .ci/deploy.sh .ci/deploy-remote.sh
-        python3 -m pip install --no-cache-dir --quiet 'coverage==7.16.2'
+        python3 -m pip install --no-cache-dir --quiet 'coverage==7.16.2' 'defusedxml==0.7.1'
         python3 -m coverage run --branch --source=mutmut_to_stryker -m unittest scripts/tests/test_mutmut_to_stryker.py
         python3 -m coverage report --fail-under=90
         python3 -m coverage run --append --branch --source=check_jacoco_full_coverage -m unittest scripts/tests/test_check_jacoco_full_coverage.py
@@ -439,9 +439,15 @@ steps:
   # previous version, so a deleted test can fail main although the diff is fully covered.
   - name: analysis-coverage-full-backend
     image: registry.chillcode.de/dockerhub-cache/library/python:3.14-slim
+    environment:
+      PIP_INDEX_URL: https://artifacts.chillcode.de/pypi/pypi-virtual/simple/
     volumes: [{name: shared, path: /shared}]
     commands:
-      - cd /shared/src && python3 scripts/check_jacoco_full_coverage.py backend/target/site/jacoco/jacoco.xml
+      - |
+        set -eu
+        cd /shared/src
+        pip install --no-cache-dir --quiet 'defusedxml==0.7.1'
+        python3 scripts/check_jacoco_full_coverage.py backend/target/site/jacoco/jacoco.xml
     depends_on: [analysis-coverage-new-code]
     when:
       event: [pull_request]

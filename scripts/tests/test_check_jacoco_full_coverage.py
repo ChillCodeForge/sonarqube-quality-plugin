@@ -98,6 +98,9 @@ class JacocoFullCoverageTest(unittest.TestCase):
             "empty file": "",
             "truncated XML": report(COVERED)[:-20],
             "unknown encoding": '<?xml version="1.0" encoding="bogus"?><report/>',
+            "entity declaration": report(COVERED).replace(
+                ' "report.dtd">', ' "report.dtd" [<!ENTITY a "b">]>'
+            ),
             "not a JaCoCo report": report(COVERED).replace("report", "coverage"),
             "stray line beside valid ones": report(COVERED).replace("</report>", f"{COVERED}</report>"),
             "no line data": report(),

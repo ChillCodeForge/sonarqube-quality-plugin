@@ -8,14 +8,15 @@ A line is uncovered when ``mi > 0 and ci == 0``; a branch is uncovered when
 from __future__ import annotations
 
 import sys
-import xml.etree.ElementTree as ET
 from pathlib import Path
+
+from defusedxml import ElementTree as ET
 
 COUNTERS = ("nr", "mi", "ci", "mb", "cb")
 
 
 def find_gaps(path: Path) -> list[str]:
-    """Return one message per line with a gap, or raise on an unusable report."""
+    """Return one message per gap line and missed total; raise on an unusable report."""
     root = ET.parse(path).getroot()
     if root.tag != "report":
         raise ValueError(f"root element is <{root.tag}>, not a JaCoCo <report>")
