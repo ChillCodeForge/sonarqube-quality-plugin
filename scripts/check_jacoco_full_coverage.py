@@ -9,10 +9,52 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 from defusedxml import ElementTree as ET
 
 COUNTERS = ("nr", "mi", "ci", "mb", "cb")
+
+
+def gap_kinds(line: Any, name: str) -> tuple[str, list[str]]:
+    """Return the line number and what is uncovered on it."""
+    values = [line.get(counter, "") for counter in COUNTERS]
+    if not all(value.isdecimal() for value in values):
+        raise ValueError(f"{name}: <line> needs non-negative integers {', '.join(COUNTERS)}")
+    number, missed, covered, missed_branches, _ = map(int, values)
+    kinds = []
+    if missed > 0 and covered == 0:
+        kinds.append("uncovered line")
+    if missed_branches > 0:
+        kinds.append("uncovered branch")
+    return str(number), kinds
+
+
+def line_gaps(root: Any) -> list[str]:
+    """Check every source line; a report without line data proves nothing."""
+    lines = [
+        (f"{package.get('name')}/{source.get('name')}", line)
+        for package in root.iter("package")
+        for source in package.findall("sourcefile")
+        for line in source.findall("line")
+    ]
+    if not lines or len(lines) != sum(1 for _ in root.iter("line")):
+        raise ValueError("report has no line data, or <line> elements outside a package source file")
+    gaps = []
+    for name, line in lines:
+        number, kinds = gap_kinds(line, name)
+        if kinds:
+            gaps.append(f"{name}:{number}: {', '.join(kinds)}")
+    return gaps
+
+
+def total_gaps(root: Any) -> list[str]:
+    """The totals also cover classes JaCoCo could not attribute to a source line."""
+    return [
+        f"report total: {counter.get('missed')} missed {counter.get('type')}"
+        for counter in root.findall("counter")
+        if counter.get("type") in ("LINE", "BRANCH") and counter.get("missed") != "0"
+    ]
 
 
 def find_gaps(path: Path) -> list[str]:
@@ -20,33 +62,7 @@ def find_gaps(path: Path) -> list[str]:
     root = ET.parse(path).getroot()
     if root.tag != "report":
         raise ValueError(f"root element is <{root.tag}>, not a JaCoCo <report>")
-    gaps: list[str] = []
-    checked = 0
-    for package in root.iter("package"):
-        for source in package.findall("sourcefile"):
-            name = f"{package.get('name')}/{source.get('name')}"
-            for line in source.findall("line"):
-                values = [line.get(counter, "") for counter in COUNTERS]
-                if not all(value.isdecimal() for value in values):
-                    raise ValueError(f"{name}: <line> needs non-negative integers {', '.join(COUNTERS)}")
-                number, missed, covered, missed_branches, _ = map(int, values)
-                checked += 1
-                kinds = []
-                if missed > 0 and covered == 0:
-                    kinds.append("uncovered line")
-                if missed_branches > 0:
-                    kinds.append("uncovered branch")
-                if kinds:
-                    gaps.append(f"{name}:{number}: {', '.join(kinds)}")
-    # A report without line data proves nothing, so it must not pass.
-    if not checked or checked != sum(1 for _ in root.iter("line")):
-        raise ValueError("report has no line data, or <line> elements outside a package source file")
-    # The totals also cover classes JaCoCo could not attribute to a source line.
-    for counter in root.findall("counter"):
-        kind, missed_total = counter.get("type"), counter.get("missed")
-        if kind in ("LINE", "BRANCH") and missed_total != "0":
-            gaps.append(f"report total: {missed_total} missed {kind}")
-    return gaps
+    return line_gaps(root) + total_gaps(root)
 
 
 def main(argv: list[str]) -> int:
