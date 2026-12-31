@@ -235,7 +235,7 @@ Legacy data of any other key (for example a project key with `_` or `:`, or a br
 
 Each project may hold reports for at most `chillcode.mutation.maxBranchesPerProject` branches (default 64). `delete` without `tool` frees a branch's slot.
 
-An upload first removes expired pull request reports of its own project, then checks the cap, both under one per-project lock. Expired means the branch is named `pull-<n>` or `PR-<n>` (in any case, whatever it is used for) and its newest report is older than `chillcode.mutation.retention.prDays` days. One upload removes at most 16 branches, also in a full project; a removal that fails counts toward the 16, and branches that keep failing are retried first, so fix what the log names. The branch being uploaded, other branches, other projects, legacy directories and mutation state are never touched, and links are not followed. A branch that cannot be checked or removed is logged and kept; the upload goes on. Nothing else runs the cleanup. Only report files and the directories this empties are removed; downloads and views do not extend a branch's life. The removal happens before the upload is checked, so also an upload that is then refused removes expired reports. Project directories stay, also empty ones.
+An upload first removes expired pull request reports of its own project, then checks the cap, both under one per-project lock. Expired means the branch is named `pull-<n>` or `PR-<n>` (in any case, whatever it is used for) and its newest report is older than `chillcode.mutation.retention.prDays` days. One upload removes at most 16 branches, also in a full project; a removal that fails counts toward the 16, and branches that keep failing are retried first, so fix what the log names. The branch being uploaded, other branches, other projects, legacy directories and mutation state are never touched, and links are not followed. A branch that cannot be checked or removed is logged and kept; the upload goes on. Nothing else runs the cleanup. Only report files and the directories this empties are removed; downloads and views do not extend a branch's life. The removal happens before the cap checks, so an upload refused with 413 also removes expired reports; a report rejected earlier (400 or 422) removes nothing. Project directories stay, also empty ones.
 
 A project that already holds more branches than the cap loses nothing to the cap: its existing branches stay writable, and only new branches answer 413. It gets below the cap as expired pull request branches go (16 per upload), by `delete`, or by raising `chillcode.mutation.maxBranchesPerProject`.
 
@@ -247,7 +247,7 @@ A project that already holds more branches than the cap loses nothing to the cap
 |---|---|
 | `NO_OWNER` | A name holds a character the old sanitizer replaced, so no key owns the directory. |
 | `MOVES_ON_ACCESS` | The key and branch of the same names own it; their next access moves it. Whether such a project exists is not checked. |
-| `SHADOWED` | Owned, but the current layout already has that branch, so it is never read again. |
+| `SHADOWED` | Owned, but the current layout already has that branch, so it is not read while that branch exists. After a `delete` or the pull request cleanup removes the branch, the next access moves the old reports back. |
 | `EMPTY` | A project directory without a branch directory. |
 | `LINK` | A symbolic link, not followed. |
 | `UNREADABLE` | The plugin could not read it. |
@@ -270,7 +270,7 @@ Two behaviours are new:
 - **Reports are deleted automatically.** The first uploads of a project remove its pull request reports (`pull-<n>`/`PR-<n>`) whose newest report is older than 14 days, at most 16 branches per upload. There is no undo.
 - **New branches can be refused.** A project that holds 64 report branches answers 413 for a further one. Branches other than pull requests never expire.
 
-Before the deployment that restarts SonarQube:
+A push to `main` runs the deployment and restarts SonarQube, so all of this must be done **before the merge**:
 
 1. Decide whether the 14-day removal is wanted. To keep the reports, `chillcode.mutation.retention.prDays=0` must be in `conf/sonar.properties` **before** the new plugin starts.
 2. On the storage volume, look at `@mutation-reports/<project>/` for `pull-*`/`PR-*` directories older than the retention and for projects with 64 or more branches. The plugin has no action that lists the current layout; `legacy_inventory` covers only the old one.
