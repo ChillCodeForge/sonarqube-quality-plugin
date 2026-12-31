@@ -82,15 +82,71 @@ class LegacyInventoryTest {
   }
 
   @Test
-  void listsAProjectDirectoryWithoutBranches() throws IOException {
+  void aProjectDirectoryWithoutBranchesIsEmptyAndCountsItsFiles() throws IOException {
     Files.createDirectories(root.resolve("empty_one"));
+    file("owned/stray", "x");
     file("top-level-file", "x");
 
     LegacyInventory.Result result = storage().legacyInventory();
 
+    assertEquals(2, result.directories().size());
+    LegacyInventory.Entry owned = entry(result, "owned", "null");
+    assertEquals(LegacyInventory.Status.EMPTY, owned.status());
+    assertEquals(1, owned.otherEntries());
+    assertNull(owned.newestReportAt());
+    assertEquals(LegacyInventory.Status.EMPTY, entry(result, "empty_one", "null").status());
+  }
+
+  @Test
+  void aFileBesideTheBranchesIsNoBranchAndTheNewestReportWins() throws IOException {
+    file("a_b/stray", "x");
+    Path current = file("a_b/main/current.json.gz", "1");
+    Path tool = file("a_b/main/tools/pitest.json.gz", "1");
+    Files.setLastModifiedTime(current, FileTime.from(Instant.parse("2026-03-01T00:00:00Z")));
+    Files.setLastModifiedTime(tool, FileTime.from(Instant.parse("2026-02-01T00:00:00Z")));
+
+    LegacyInventory.Result result = storage().legacyInventory();
+
     assertEquals(1, result.directories().size());
-    assertNull(result.directories().get(0).branch());
-    assertNull(result.directories().get(0).newestReportAt());
+    assertEquals(
+        Instant.parse("2026-03-01T00:00:00Z"), result.directories().get(0).newestReportAt());
+  }
+
+  @Test
+  void anUnreadableBranchIsReportedOnItsOwn() throws IOException {
+    file("a_b/main/current.json.gz", "a");
+    MutationReportStorageService storage = storage();
+    Path branch = root.resolve("a_b/main");
+
+    LegacyInventory.Result result;
+    try (MockedStatic<Files> ignored =
+        mockStatic(
+            Files.class,
+            invocation -> {
+              if ("list".equals(invocation.getMethod().getName())
+                  && branch.equals(invocation.getArgument(0))) {
+                throw new IOException("unreadable");
+              }
+              return invocation.callRealMethod();
+            })) {
+      result = storage.legacyInventory();
+    }
+
+    assertEquals(LegacyInventory.Status.UNREADABLE, entry(result, "a_b", "main").status());
+  }
+
+  @Test
+  void aLinkedBranchIsNamedButNeverFollowed(@TempDir Path outside) throws IOException {
+    Files.createDirectories(root.resolve("proj"));
+    try {
+      Files.createSymbolicLink(root.resolve("proj/linked"), outside);
+    } catch (IOException | UnsupportedOperationException noLinks) {
+      abort("this host cannot create symbolic links");
+    }
+
+    LegacyInventory.Result result = storage().legacyInventory();
+
+    assertEquals(LegacyInventory.Status.LINK, entry(result, "proj", "linked").status());
   }
 
   @Test
@@ -112,7 +168,7 @@ class LegacyInventoryTest {
 
   @Test
   void stopsAtTheEntryLimitAndSaysSo() throws IOException {
-    for (int i = 0; i <= LegacyInventory.MAX_ENTRIES; i++) {
+    for (int i = 0; i < LegacyInventory.MAX_ENTRIES + 2; i++) {
       Files.createDirectories(root.resolve("p_" + i));
     }
 

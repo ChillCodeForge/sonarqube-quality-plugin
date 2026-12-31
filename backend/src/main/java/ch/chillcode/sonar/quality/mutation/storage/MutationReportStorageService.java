@@ -696,7 +696,7 @@ public class MutationReportStorageService {
     Path branchDir = branchDir(report.getProject(), report.getBranch());
     Path projectDir = branchDir.getParent();
     synchronized (projectLockOf(projectDir)) {
-      sweepPrReports(projectDir, branchDir);
+      sweepPrReports(projectDir, branchDir, prSweepBudget);
       checkBranchLimit(projectDir, branchDir);
       synchronized (lockOf(branchDir)) {
         beforeToolLimitCheck(branchDir);
@@ -710,16 +710,22 @@ public class MutationReportStorageService {
     return projectLocks[Math.floorMod(projectDir.hashCode(), projectLocks.length)];
   }
 
-  /** Refuses a report that would give the project more than its cap of branches with reports. */
+  /**
+   * Refuses a report that would give the project more than its cap of branches with reports. A full
+   * project first removes as many further expired pull request branches as it needs for this one.
+   */
   private void checkBranchLimit(Path projectDir, Path branchDir) throws IOException {
     if (!reportFiles(branchDir).isEmpty()) {
       return;
     }
     int held = 0;
     for (Path other : branchDirs(projectDir)) {
-      if (!reportFiles(other).isEmpty()) {
+      if (holdsReports(other)) {
         held++;
       }
+    }
+    if (held >= maxBranchesPerProject) {
+      held -= sweepPrReports(projectDir, branchDir, held - maxBranchesPerProject + 1);
     }
     if (held >= maxBranchesPerProject) {
       throw new BranchLimitException(
@@ -730,30 +736,42 @@ public class MutationReportStorageService {
     }
   }
 
+  /** A branch that cannot be read counts as held, so it neither frees a slot nor blocks all. */
+  private static boolean holdsReports(Path branchDir) {
+    try {
+      return !reportFiles(branchDir).isEmpty();
+    } catch (IOException e) {
+      LOG.warn("Counting unreadable report branch {} against the cap: {}", branchDir, e.toString());
+      return true;
+    }
+  }
+
   /**
-   * Removes the reports of up to {@link #PR_SWEEP_BUDGET} of the project's pull request branches
-   * ({@code pull-<n>} or {@code PR-<n>}) whose newest report is older than {@code
-   * chillcode.mutation.retention.prDays} days ({@code 0} disables the removal). Only this project's
-   * directory below {@link #REPORT_ROOT} is entered: other projects, legacy directories and state
-   * files are never touched, links are not followed, and neither is {@code inUse}, the branch being
-   * uploaded. A branch that cannot be checked or removed is logged and left; the upload goes on.
+   * Removes the reports of up to {@code budget} of the project's pull request branches ({@code
+   * pull-<n>} or {@code PR-<n>}, in any case) whose newest report is older than {@code
+   * chillcode.mutation.retention.prDays} days ({@code 0} disables the removal), and returns how
+   * many it removed. Only this project's directory below {@link #REPORT_ROOT} is entered: other
+   * projects, legacy directories and state files are never touched, links are not followed, and
+   * neither is {@code inUse}, the branch being uploaded. A branch that cannot be checked or removed
+   * is logged and left; the upload goes on. The project directory stays, so a legacy move into it
+   * that runs at the same time keeps its target.
    */
-  private void sweepPrReports(Path projectDir, Path inUse) {
+  private int sweepPrReports(Path projectDir, Path inUse, int budget) {
     if (prRetentionDays == 0) {
-      return;
+      return 0;
     }
     long cutoff = clock.millis() - prRetentionDays * DAY_MILLIS;
-    int budget = prSweepBudget;
+    int removed = 0;
     List<Path> branches;
     try {
       branches = branchDirs(projectDir);
     } catch (IOException e) {
       LOG.warn("Cannot sweep pull request reports of {}: {}", projectDir, e.toString());
-      return;
+      return 0;
     }
     for (Path branchDir : branches) {
-      if (budget == 0) {
-        return;
+      if (removed == budget) {
+        break;
       }
       if (branchDir.equals(inUse)
           || !PR_BRANCH.matcher(branchDir.getFileName().toString()).matches()) {
@@ -762,8 +780,9 @@ public class MutationReportStorageService {
       synchronized (lockOf(branchDir)) {
         try {
           if (expired(reportFiles(branchDir), cutoff)) {
-            budget--;
-            deleteBranch(branchDir);
+            deleteReportFiles(branchDir);
+            removeEmptyDirectories(List.of(branchDir.resolve(TOOLS_DIR), branchDir));
+            removed++;
             LOG.info("Removed expired pull request mutation reports {}", branchDir);
           }
         } catch (IOException e) {
@@ -771,6 +790,7 @@ public class MutationReportStorageService {
         }
       }
     }
+    return removed;
   }
 
   /** True iff there is a report and every one is older than {@code cutoff}. */
@@ -1135,11 +1155,15 @@ public class MutationReportStorageService {
   }
 
   private static void deleteBranch(Path branchDir) throws IOException {
+    deleteReportFiles(branchDir);
+    removeEmptyDirectories(branchDir);
+  }
+
+  private static void deleteReportFiles(Path branchDir) throws IOException {
     Files.deleteIfExists(branchDir.resolve(FILE_NAME));
     for (Path file : toolFiles(branchDir.resolve(TOOLS_DIR))) {
       Files.deleteIfExists(file);
     }
-    removeEmptyDirectories(branchDir);
   }
 
   /** Deletes one tool's report of the branch (and a legacy report of that tool). */
@@ -1159,7 +1183,12 @@ public class MutationReportStorageService {
   }
 
   private static void removeEmptyDirectories(Path branchDir) {
-    for (Path dir : List.of(branchDir.resolve(TOOLS_DIR), branchDir, branchDir.getParent())) {
+    removeEmptyDirectories(List.of(branchDir.resolve(TOOLS_DIR), branchDir, branchDir.getParent()));
+  }
+
+  /** Removes the directories in order, up to the first one that still holds something. */
+  private static void removeEmptyDirectories(List<Path> dirs) {
+    for (Path dir : dirs) {
       try {
         Files.deleteIfExists(dir);
       } catch (IOException notEmpty) {

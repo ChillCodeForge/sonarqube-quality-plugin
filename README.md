@@ -221,7 +221,7 @@ A branch keeps one report per mutation tool, so a repository whose CI uploads tw
 - `download`, `summary`, `status`, `badge` and the Sonar measures read the aggregate of the branch's tools: files and mutants side by side (a file reported by two tools becomes one row with both tools' mutants and the alphabetically first language they give it, whatever order they uploaded in), counts summed and the score recomputed over all mutants with the same formula as a single tool's. A single tool reads exactly as before. `summary` adds a per-tool breakdown `tools` (tool name, report tool, language, `updatedAt`, score and counts per tool); with several tools its `tool` and `language` list the distinct values, comma-separated.
 - Stale tools: a tool report stored more than `chillcode.mutation.toolRetentionDays` (default 14) days before the branch's newest tool report is ignored by all reads but kept on disk, so a tool that stopped uploading drops out of the numbers instead of freezing them. It counts again with its next upload. To remove it at once, call `delete` with its `tool`.
 - Legacy single reports (plugin 1.1.0 and older, `current.json.gz` in the branch directory) are read as one tool under their derived name until that tool uploads again, which removes the legacy file. An unreadable report file is skipped with a warning.
-- `delete` without `tool` removes every tool report of the branch (the legacy one included); with `tool` only that tool's. Pull-request report directories (`pull-<n>`/`PR-<n>`) are not removed automatically: the plugin contains a cleanup for them (it would remove all tool reports of such a branch once its newest one is older than `chillcode.mutation.retention.prDays`, cover `@mutation-reports` and the legacy directories not moved yet, and never enter another root whose name starts with `@`), but nothing runs it today.
+- `delete` without `tool` removes every tool report of the branch (the legacy one included); with `tool` only that tool's. Expired pull request reports are removed by the next upload of the same project, see "Branch cap and pull request cleanup".
 
 ### Storage layout
 
@@ -235,7 +235,7 @@ Legacy data of any other key (for example a project key with `_` or `:`, or a br
 
 Each project may hold reports for at most `chillcode.mutation.maxBranchesPerProject` branches (default 64). `delete` without `tool` frees a branch's slot.
 
-An upload first removes expired pull request reports of its own project, then checks the cap, both under one per-project lock. Expired means the branch is named `pull-<n>` or `PR-<n>` and its newest report is older than `chillcode.mutation.retention.prDays` days. One upload removes at most 16 branches. The branch being uploaded, other branches, other projects, legacy directories and mutation state are never touched, and links are not followed. A branch that cannot be checked or removed is logged and kept; the upload goes on. Nothing else runs the cleanup. Only report files are removed; downloads and views do not extend a branch's life.
+An upload first removes expired pull request reports of its own project, then checks the cap, both under one per-project lock. Expired means the branch is named `pull-<n>` or `PR-<n>` (in any case, whatever it is used for) and its newest report is older than `chillcode.mutation.retention.prDays` days. One upload removes at most 16 branches, and more only as far as a full project needs them for a new branch. The branch being uploaded, other branches, other projects, legacy directories and mutation state are never touched, and links are not followed. A branch that cannot be checked or removed is logged and kept; the upload goes on. Nothing else runs the cleanup. Only report files are removed; downloads and views do not extend a branch's life.
 
 ### Legacy directory inventory
 
@@ -246,6 +246,7 @@ An upload first removes expired pull request reports of its own project, then ch
 | `NO_OWNER` | A name holds a character the old sanitizer replaced, so no key owns the directory. |
 | `MOVES_ON_ACCESS` | The key and branch of the same names own it; their next access moves it. Whether such a project exists is not checked. |
 | `SHADOWED` | Owned, but the current layout already has that branch, so it is never read again. |
+| `EMPTY` | A project directory without a branch directory. |
 | `LINK` | A symbolic link, not followed. |
 | `UNREADABLE` | The plugin could not read it. |
 
@@ -258,7 +259,9 @@ The web service reads `chillcode.mutation.maxToolsPerBranch` from the server con
 1. With the default cap, upload two reports under different tool names with different mutant counts to one branch of a test project.
 2. Set `chillcode.mutation.maxToolsPerBranch=1` in `conf/sonar.properties` and restart the test instance.
 3. `summary` now reports only the newest tool's `totalMutants`.
-4. Analyse the project and read the measure `mutation_total`. The newest tool's count means the Compute Engine sees the setting; the sum of both means it uses the default.
+4. Run a branch analysis of the same branch (not a pull request, and without `sonar.chillcode.mutationReport`, which bypasses the stored reports) and read the measure `mutation_total`. The newest tool's count means the Compute Engine sees the setting; the sum of both means it uses the default. Then restore the setting and restart.
+
+**Upgrading:** two behaviours are new. The first upload of a project removes its pull request reports older than 14 days (set `chillcode.mutation.retention.prDays=0` before the upgrade to keep them), and an upload can answer 413 when a project already holds 64 report branches.
 
 ## Mutation state (incremental runs)
 

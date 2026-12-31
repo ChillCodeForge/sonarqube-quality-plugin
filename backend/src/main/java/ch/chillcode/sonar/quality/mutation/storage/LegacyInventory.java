@@ -33,6 +33,8 @@ public final class LegacyInventory {
     MOVES_ON_ACCESS,
     /** Owned, but the current layout already has this branch: the plugin never reads it again. */
     SHADOWED,
+    /** A project directory without a branch directory; the plugin never reads it. */
+    EMPTY,
     /** A symbolic link; it is not followed. */
     LINK,
     /** The directory could not be read. */
@@ -71,6 +73,9 @@ public final class LegacyInventory {
     LegacyInventory inventory = new LegacyInventory(root);
     if (Files.isDirectory(root)) {
       for (Path project : children(root)) {
+        if (inventory.truncated) {
+          break;
+        }
         // "@" starts every root of the current layout and never a legacy project directory.
         if (!name(project).startsWith("@")) {
           inventory.addProject(project);
@@ -93,15 +98,16 @@ public final class LegacyInventory {
       return;
     }
     try {
+      List<Path> children = children(project);
       List<Path> branches =
-          children(project).stream()
+          children.stream()
               .filter(
                   child ->
                       Files.isSymbolicLink(child)
                           || Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS))
               .toList();
       if (branches.isEmpty()) {
-        add(Entry.of(name(project), null, statusOf(name(project), null)));
+        add(new Entry(name(project), null, Status.EMPTY, 0, 0, null, children.size()));
       }
       branches.forEach(branch -> addBranch(name(project), branch));
     } catch (IOException e) {
@@ -158,14 +164,13 @@ public final class LegacyInventory {
 
   private Status statusOf(String project, String branch) {
     if (!MutationReportStorageService.ownsLegacyDirectory(project)
-        || (branch != null && !MutationReportStorageService.ownsLegacyDirectory(branch))) {
+        || !MutationReportStorageService.ownsLegacyDirectory(branch)) {
       return Status.NO_OWNER;
     }
     // An owned name is its own encoding in the current layout.
-    if (branch != null
-        && Files.exists(
-            root.resolve(MutationReportStorageService.REPORT_ROOT).resolve(project).resolve(branch),
-            LinkOption.NOFOLLOW_LINKS)) {
+    if (Files.exists(
+        root.resolve(MutationReportStorageService.REPORT_ROOT).resolve(project).resolve(branch),
+        LinkOption.NOFOLLOW_LINKS)) {
       return Status.SHADOWED;
     }
     return Status.MOVES_ON_ACCESS;

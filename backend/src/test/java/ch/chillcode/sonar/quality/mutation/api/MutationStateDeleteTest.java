@@ -201,11 +201,14 @@ class MutationStateDeleteTest {
   @Test
   void anAdminReadsTheLegacyInventory() throws Exception {
     Files.createDirectories(root.resolve("a_b/main"));
+    Files.writeString(root.resolve("a_b/main/current.json.gz"), "x");
+    Files.createDirectories(root.resolve("c_d/main"));
 
     RecordingResponse response = inventory(ADMIN);
 
     assertTrue(response.body().contains("\"project\":\"a_b\""), response.body());
     assertTrue(response.body().contains("\"status\":\"NO_OWNER\""), response.body());
+    assertTrue(response.body().contains("\"newestReportAt\":\"2"), response.body());
   }
 
   @Test

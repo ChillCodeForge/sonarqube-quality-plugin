@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.abort;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
@@ -291,5 +292,173 @@ class MutationBranchQuotaTest {
     assertTrue(Files.exists(main));
     assertTrue(Files.exists(stuck));
     assertFalse(Files.exists(next));
+  }
+
+  @Test
+  void aFullProjectRemovesAsManyExpiredBranchesAsItNeedsBeyondTheBudget(@TempDir Path root)
+      throws IOException {
+    MutationReportStorageService filling = storage(root, 8, 0);
+    for (int i = 1; i <= 4; i++) {
+      age(store(filling, "proj", "pull-" + i), 100 * DAY);
+    }
+    MutationReportStorageService storage = storage(root, 2, 14);
+    storage.setPrSweepBudget(1);
+
+    assertDoesNotThrow(() -> store(storage, "proj", "main"));
+
+    // one by the budget, then two more to get below the cap of two; the fourth stays for later
+    try (var branches = Files.list(root.resolve("@mutation-reports/proj"))) {
+      assertEquals(2, branches.count());
+    }
+  }
+
+  @Test
+  void aBranchDirectoryWithoutReportsTakesNoSlotAndNoSweepBudget(@TempDir Path root)
+      throws IOException {
+    MutationReportStorageService storage = storage(root, 2, 14);
+    storage.setPrSweepBudget(1);
+    Path expired = store(storage, "proj", "pull-1");
+    age(expired, 100 * DAY);
+    Path empty = root.resolve("@mutation-reports/proj/pull-0");
+    Files.createDirectories(empty);
+
+    store(storage, "proj", "main");
+
+    assertTrue(Files.exists(empty));
+    assertFalse(Files.exists(expired));
+    assertDoesNotThrow(() -> store(storage, "proj", "develop"));
+  }
+
+  @Test
+  void anUnreadableBranchCountsAsHeldWithoutBlockingOrLeakingItsPath(@TempDir Path root)
+      throws IOException {
+    MutationReportStorageService storage = storage(root, 3, 14);
+    Path tools = store(storage, "proj", "broken").getParent();
+
+    try (MockedStatic<Files> ignored = failing("list", tools)) {
+      assertDoesNotThrow(() -> store(storage, "proj", "main"));
+      assertDoesNotThrow(() -> store(storage, "proj", "develop"));
+      var refused =
+          assertThrows(
+              MutationReportStorageService.BranchLimitException.class,
+              () -> store(storage, "proj", "third"));
+      assertFalse(refused.getMessage().contains("broken"), refused.getMessage());
+    }
+  }
+
+  @Test
+  void theSweepKeepsTheProjectDirectory(@TempDir Path root) throws IOException {
+    MutationReportStorageService storage = storage(root, 8, 14);
+    age(store(storage, "proj", "pull-1"), 100 * DAY);
+    Path projectDir = root.resolve("@mutation-reports/proj");
+
+    try (MockedStatic<Files> files =
+        mockStatic(Files.class, invocation -> invocation.callRealMethod())) {
+      store(storage, "proj", "main");
+      files.verify(() -> Files.deleteIfExists(projectDir), org.mockito.Mockito.never());
+    }
+  }
+
+  @Test
+  void theSweepFollowsNeitherALinkedBranchNorALinkedToolsDirectory(
+      @TempDir Path root, @TempDir Path outside) throws IOException {
+    MutationReportStorageService storage = storage(root, 8, 14);
+    Path foreign = outside.resolve("tools/pitest.json.gz");
+    Files.createDirectories(foreign.getParent());
+    Files.writeString(foreign, "x");
+    age(foreign, 100 * DAY);
+    Path project = root.resolve("@mutation-reports/proj");
+    Files.createDirectories(project.resolve("pull-2"));
+    try {
+      Files.createSymbolicLink(project.resolve("pull-1"), outside);
+      Files.createSymbolicLink(project.resolve("pull-2/tools"), foreign.getParent());
+    } catch (IOException | UnsupportedOperationException noLinks) {
+      abort("this host cannot create symbolic links");
+    }
+
+    store(storage, "proj", "main");
+
+    assertTrue(Files.exists(foreign));
+  }
+
+  @Test
+  void aDeleteWaitsForAnUploadOfTheSameProject(@TempDir Path root) throws Exception {
+    AtomicReference<Thread> delete = new AtomicReference<>();
+    MutationReportStorageService storage =
+        new MutationReportStorageService(config(root, 8, 14)) {
+          @Override
+          void beforeToolLimitCheck(Path branchDir) {
+            if (delete.get() == null) {
+              String other = otherStripe(this, root, branchDir);
+              delete.set(startAndAwaitBlockedOrDone(() -> deleteReport("proj", other)));
+              assertEquals(Thread.State.BLOCKED, delete.get().getState());
+            }
+          }
+        };
+
+    store(storage, "proj", "main");
+    delete.get().join();
+  }
+
+  @Test
+  void theSweepWaitsForTheLockOfTheBranchItRemoves(@TempDir Path root) throws Exception {
+    MutationReportStorageService storage = storage(root, 8, 14);
+    Path main = store(storage, "proj", "main").getParent().getParent();
+    String stale = otherStripe(storage, root, main);
+    Path expired = store(storage, "proj", stale);
+    age(expired, 100 * DAY);
+    Thread upload;
+
+    synchronized (storage.lockOf(expired.getParent().getParent())) {
+      upload = startAndAwaitBlockedOrDone(() -> store(storage, "proj", "main"));
+      assertEquals(Thread.State.BLOCKED, upload.getState());
+      assertTrue(Files.exists(expired));
+    }
+    upload.join();
+
+    assertFalse(Files.exists(expired));
+  }
+
+  private static String otherStripe(MutationReportStorageService storage, Path root, Path branch) {
+    for (int i = 1; ; i++) {
+      Path candidate = root.resolve("@mutation-reports/proj/pull-" + i);
+      if (storage.lockOf(candidate) != storage.lockOf(branch)) {
+        return "pull-" + i;
+      }
+    }
+  }
+
+  private interface Action {
+    void run() throws IOException;
+  }
+
+  private static Thread startAndAwaitBlockedOrDone(Action action) {
+    Thread thread =
+        new Thread(
+            () -> {
+              try {
+                action.run();
+              } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+              }
+            });
+    thread.start();
+    while (thread.getState() != Thread.State.BLOCKED
+        && thread.getState() != Thread.State.TERMINATED) {
+      Thread.onSpinWait();
+    }
+    return thread;
+  }
+
+  private static MockedStatic<Files> failing(String method, Path target) {
+    return mockStatic(
+        Files.class,
+        invocation -> {
+          if (method.equals(invocation.getMethod().getName())
+              && target.equals(invocation.getArgument(0))) {
+            throw new IOException("unreadable " + target);
+          }
+          return invocation.callRealMethod();
+        });
   }
 }
