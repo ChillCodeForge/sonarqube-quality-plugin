@@ -239,7 +239,7 @@ An upload removes nothing: the plugin cannot know whether a pull request is open
 
 `POST api/chillcode_mutation/delete_closed_pull_request?projectKey=<key>&branch=pull-<n>&closedAt=<time>` (Execute Analysis on the project)
 
-`closedAt` is when the pull request was merged or closed, with a zone, such as `2026-12-01T10:00:00Z`. Send it only for a pull request the Git server currently reports as closed; if the state cannot be determined, do not call. The reports are removed only if `closedAt` and the branch's newest report are both older than `chillcode.mutation.retention.prDays` days. The answer's `status` says what happened:
+`closedAt` is when the pull request was merged or closed, with a zone, such as `2026-12-01T10:00:00Z`; times before 2000 count as not set. Send it only for a pull request the Git server currently reports as closed; if the state cannot be determined, do not call. The reports are removed only if `closedAt` and the branch's newest report are both older than `chillcode.mutation.retention.prDays` days. The answer's `status` says what happened:
 
 | `status` | Meaning |
 |---|---|
@@ -248,7 +248,7 @@ An upload removes nothing: the plugin cannot know whether a pull request is open
 | `no_report` | The current layout holds no report for this branch; nothing was removed. |
 | `retention_off` | `prDays` is `0`; nothing was removed. |
 
-`branch` must be `pull-<n>` or `PR-<n>` (in any case), otherwise 400, also for a `closedAt` that is no time. Legacy directories and mutation state are never touched.
+`branch` must be `pull-<n>` or `PR-<n>` (in any case), otherwise 400, also for a `closedAt` that is no time, has no zone or lies before 2000. Legacy directories and mutation state are never touched.
 
 **Nothing calls this action yet.** Until a CI job does, pull request reports accumulate and count toward the cap. A project that holds the cap or more keeps its existing branches writable and answers 413 only for new ones; free slots with `delete`, this action, or a higher `chillcode.mutation.maxBranchesPerProject`.
 
@@ -357,7 +357,7 @@ Limits (each answered 413, nothing partial is kept): one file at most `chillcode
 | `GET /api/chillcode_mutation/badge?projectKey={key}&branch={branch}` | Return a mutation-score SVG badge. |
 | `POST /api/chillcode_mutation/state_upload?projectKey={key}&branch={branch}&name={name}` | Store a raw mutation-tool state file (multipart part `state`) byte for byte, replacing only the same project, branch and name. Requires "Execute Analysis" on the project. |
 | `GET /api/chillcode_mutation/state_download?projectKey={key}&branch={branch}&name={name}` | Return the stored state file as `application/octet-stream` with header `X-Content-SHA256`; 404 when absent. Requires "Execute Analysis" on the project. |
-| `POST /api/chillcode_mutation/delete_closed_pull_request?projectKey={key}&branch=pull-{n}&closedAt={time}` | Delete the reports of a closed pull request after the retention. |
+| `POST /api/chillcode_mutation/delete_closed_pull_request?projectKey={key}&branch=pull-{n}&closedAt={time}` | Delete the reports of a closed pull request after the retention. Requires "Execute Analysis" on the project. |
 | `POST /api/chillcode_mutation/state_delete?projectKey={key}&branch={branch}&name={name}` | Delete one stored state file and the branch and project directories this empties; 404 when absent, 400 for an invalid name, project key or branch. Requires the global "Administer System" permission. |
 | `POST /api/chillcode_ci/handoff_upload?projectKey={key}&commit={sha}&name={name}` | Store a CI handoff file (`file` is required multipart data). Answers `name`, `size`, `sha256`, `expiresAt`. Requires Execute Analysis on the project. |
 | `GET /api/chillcode_ci/handoff_download?projectKey={key}&commit={sha}&name={name}` | Return the file as `application/octet-stream` with header `X-Content-SHA256`; 404 when absent or expired. Requires Execute Analysis on the project. |

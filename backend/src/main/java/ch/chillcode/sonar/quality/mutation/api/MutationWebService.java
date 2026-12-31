@@ -43,6 +43,7 @@ public class MutationWebService implements WebService {
   static final String PARAM_PROJECT_KEY = "projectKey";
   static final String PARAM_BRANCH = "branch";
   static final String PARAM_CLOSED_AT = "closedAt";
+  private static final Instant EARLIEST_CLOSING = Instant.parse("2000-01-01T00:00:00Z");
   static final String PARAM_REPORT = "report";
   static final String PARAM_NAME = "name";
   static final String PARAM_STATE = "state";
@@ -548,10 +549,8 @@ public class MutationWebService implements WebService {
       writeText(response, 400, BAD_REQUEST + "branch must be pull-<n> or PR-<n>");
       return;
     }
-    Instant closedAt;
-    try {
-      closedAt = OffsetDateTime.parse(request.mandatoryParam(PARAM_CLOSED_AT)).toInstant();
-    } catch (DateTimeParseException e) {
+    Instant closedAt = closingTime(request.mandatoryParam(PARAM_CLOSED_AT));
+    if (closedAt == null) {
       writeText(
           response, 400, BAD_REQUEST + "closedAt must be a time such as 2026-12-01T10:00:00Z");
       return;
@@ -566,6 +565,19 @@ public class MutationWebService implements WebService {
           .prop(PROP_PROJECT_KEY, projectKey)
           .prop(PROP_BRANCH, branch)
           .endObject();
+    }
+  }
+
+  /**
+   * The time with its zone, or {@code null} when it is none or lies before 2000: clients send dates
+   * such as year 1 for "not set", which must not read as "closed long ago".
+   */
+  private static Instant closingTime(String value) {
+    try {
+      Instant time = OffsetDateTime.parse(value).toInstant();
+      return time.isBefore(EARLIEST_CLOSING) ? null : time;
+    } catch (DateTimeParseException e) {
+      return null;
     }
   }
 

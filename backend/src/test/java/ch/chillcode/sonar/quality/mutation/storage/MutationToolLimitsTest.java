@@ -570,25 +570,4 @@ class MutationToolLimitsTest {
     assertTrue(Files.exists(root.resolve("@mutation-reports/proj/pull-1/other/x.json.gz")));
     assertTrue(Files.exists(root.resolve("@mutation-reports/proj/pull-2/tools/_x.json.gz")));
   }
-
-  /**
-   * Without the {@code @} guard, the walk over legacy directories would take {@code @ci-handoff}
-   * for a project and delete its old {@code pull-3} file.
-   */
-  @Test
-  void pullRequestCleanupNeverActsOnAnAtRoot(@TempDir Path root) throws IOException {
-    MutationReportStorageService storage = storage(root);
-    Path foreign = root.resolve("@ci-handoff/pull-3/current.json.gz");
-    Files.createDirectories(foreign.getParent());
-    Files.writeString(foreign, "x");
-    setAge(foreign, 30 * DAY);
-    NormalizedMutationReport fresh = parsed(PIT, "_ci-handoff", "pull-3");
-    Path real = storage.storeReport(fresh);
-
-    storage.storeReport(parsed(PIT, "_ci-handoff", "main"));
-
-    assertTrue(Files.exists(real));
-    assertTrue(Files.exists(foreign));
-    assertNotNull(storage.loadReport("_ci-handoff", "pull-3"));
-  }
 }

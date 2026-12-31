@@ -5,12 +5,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.abort;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 import ch.chillcode.sonar.quality.mutation.model.NormalizedMutationReport;
 import ch.chillcode.sonar.quality.mutation.storage.MutationReportStorageService.ClosedCleanup;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
@@ -23,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 import org.sonar.api.config.Configuration;
 
 /** Pull request reports are removed only for a pull request the caller says is closed. */
@@ -139,6 +143,99 @@ class ClosedPullRequestCleanupTest {
     assertTrue(Files.exists(legacy));
     assertFalse(Files.exists(root.resolve("@mutation-reports/proj/pull-9")));
     assertTrue(Files.exists(empty));
+  }
+
+  @Test
+  void oneRecentToolKeepsTheWholeClosedPullRequest(@TempDir Path root) throws IOException {
+    MutationReportStorageService storage = storage(root, 8, 14);
+    Path first = aged(store(storage, "pull-1"), LONG_AGO);
+    for (String name : new String[] {"a-tool.json.gz", "z-tool.json.gz"}) {
+      Path recent = first.resolveSibling(name);
+      Files.copy(first, recent);
+      aged(recent, NOW); // a copy keeps the old time on some file systems
+
+      assertEquals(
+          ClosedCleanup.RECENT, storage.deleteClosedPullRequest("proj", "pull-1", LONG_AGO));
+
+      assertTrue(Files.exists(first));
+      aged(recent, LONG_AGO);
+    }
+  }
+
+  @Test
+  void followsNoLinkedProjectBranchOrToolsDirectory(@TempDir Path root, @TempDir Path outside)
+      throws IOException {
+    MutationReportStorageService storage = storage(root, 8, 14);
+    Path foreign = outside.resolve("pull-1/tools/pitest-java.json.gz");
+    Files.createDirectories(foreign.getParent());
+    Files.writeString(foreign, "x");
+    aged(foreign, LONG_AGO);
+    Path reports = root.resolve("@mutation-reports");
+    Files.createDirectories(reports.resolve("proj/pull-3"));
+    try {
+      Files.createSymbolicLink(reports.resolve("linked"), outside);
+      Files.createSymbolicLink(reports.resolve("proj/pull-2"), outside.resolve("pull-1"));
+      Files.createSymbolicLink(reports.resolve("proj/pull-3/tools"), foreign.getParent());
+    } catch (IOException | UnsupportedOperationException noLinks) {
+      abort("this host cannot create symbolic links");
+    }
+
+    for (String[] target :
+        new String[][] {{"linked", "pull-1"}, {"proj", "pull-2"}, {"proj", "pull-3"}}) {
+      assertEquals(
+          ClosedCleanup.NO_REPORT, storage.deleteClosedPullRequest(target[0], target[1], LONG_AGO));
+    }
+
+    assertTrue(Files.exists(foreign));
+  }
+
+  @Test
+  void aLinkedProjectDirectoryIsNotEntered(@TempDir Path root) throws IOException {
+    MutationReportStorageService storage = storage(root, 8, 14);
+    Path report = aged(store(storage, "pull-1"), LONG_AGO);
+    Path projectDir = root.resolve("@mutation-reports/proj");
+
+    try (MockedStatic<Files> ignored =
+        mockStatic(
+            Files.class,
+            invocation ->
+                "isDirectory".equals(invocation.getMethod().getName())
+                        && projectDir.equals(invocation.getArgument(0))
+                    ? false
+                    : invocation.callRealMethod())) {
+      assertEquals(
+          ClosedCleanup.NO_REPORT, storage.deleteClosedPullRequest("proj", "pull-1", LONG_AGO));
+    }
+
+    assertTrue(Files.exists(report));
+  }
+
+  @Test
+  void waitsForTheLockOfTheBranch(@TempDir Path root) throws Exception {
+    MutationReportStorageService storage = storage(root, 8, 14);
+    Path report = aged(store(storage, "pull-1"), LONG_AGO);
+    Thread cleanup =
+        new Thread(
+            () -> {
+              try {
+                storage.deleteClosedPullRequest("proj", "pull-1", LONG_AGO);
+              } catch (IOException e) {
+                throw new UncheckedIOException(e);
+              }
+            });
+
+    synchronized (storage.lockOf(report.getParent().getParent())) {
+      cleanup.start();
+      while (cleanup.getState() != Thread.State.BLOCKED
+          && cleanup.getState() != Thread.State.TERMINATED) {
+        Thread.onSpinWait();
+      }
+      assertEquals(Thread.State.BLOCKED, cleanup.getState());
+      assertTrue(Files.exists(report));
+    }
+    cleanup.join();
+
+    assertFalse(Files.exists(report));
   }
 
   private static Path store(MutationReportStorageService storage, String branch)

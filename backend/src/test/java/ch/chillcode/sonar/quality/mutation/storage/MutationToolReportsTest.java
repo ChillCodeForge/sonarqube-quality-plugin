@@ -2,7 +2,6 @@ package ch.chillcode.sonar.quality.mutation.storage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -524,19 +523,6 @@ class MutationToolReportsTest {
     assertFalse(Files.exists(pit));
     assertFalse(Files.exists(py));
     assertNull(storage.loadReport("proj", "pull-9"));
-  }
-
-  @Test
-  void pullRequestCleanupKeepsAPullRequestWithOneFreshTool(@TempDir Path root) throws IOException {
-    MutationReportStorageService storage = storage(root, null);
-    Path pit = storage.storeReport(parsed(PIT, "proj", "pull-9"));
-    storage.storeReport(parsed(MUTMUT_STRYKER, "proj", "pull-9"));
-    setAge(pit, 2 * DAY);
-
-    storage.storeReport(parsed(PIT, "proj", "main"));
-
-    assertTrue(Files.exists(pit));
-    assertNotNull(storage.loadReport("proj", "pull-9"));
   }
 
   // ---- #100 item 1: an empty PIT run never leaves a stale pitest-java beside it ----

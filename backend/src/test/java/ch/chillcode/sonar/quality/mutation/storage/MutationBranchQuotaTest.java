@@ -160,7 +160,7 @@ class MutationBranchQuotaTest {
     }
   }
 
-  /** A project that was far above the cap before the upgrade converges one budget per upload. */
+  /** A project that was above the cap before the upgrade keeps all of its branches. */
   @Test
   void aProjectAboveTheCapKeepsEverythingAndStaysWritable(@TempDir Path root) throws IOException {
     MutationReportStorageService filling = storage(root, 8, 0);

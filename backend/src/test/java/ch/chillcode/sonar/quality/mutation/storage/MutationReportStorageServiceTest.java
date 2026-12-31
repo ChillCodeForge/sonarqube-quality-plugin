@@ -184,19 +184,6 @@ class MutationReportStorageServiceTest {
   }
 
   @Test
-  void cleanupKeepsBranchReportsAndRecentPullRequestReports(@TempDir Path tempDir)
-      throws IOException {
-    MutationReportStorageService storage = new MutationReportStorageService(storageAt(tempDir, 1));
-    ageByDays(store(storage, "my-project", "main"), 30);
-    store(storage, "my-project", "PR-7");
-
-    store(storage, "my-project", "develop");
-
-    assertNotNull(storage.loadReport("my-project", "main"));
-    assertNotNull(storage.loadReport("my-project", "PR-7"));
-  }
-
-  @Test
   void aStorageRootThatCannotBeCreatedFailsOnlyTheWrite(@TempDir Path tempDir) throws IOException {
     Path blocker = Files.writeString(tempDir.resolve("file"), "not a directory");
     Configuration config = storageAt(blocker.resolve("reports"), 14);

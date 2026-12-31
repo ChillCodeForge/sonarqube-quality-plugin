@@ -765,7 +765,8 @@ public class MutationReportStorageService {
     Path branchDir = reportDir(projectKey, branch);
     synchronized (projectLockOf(branchDir.getParent())) {
       synchronized (lockOf(branchDir)) {
-        if (!Files.isDirectory(branchDir, LinkOption.NOFOLLOW_LINKS)) {
+        if (!Files.isDirectory(branchDir.getParent(), LinkOption.NOFOLLOW_LINKS)
+            || !Files.isDirectory(branchDir, LinkOption.NOFOLLOW_LINKS)) {
           return ClosedCleanup.NO_REPORT;
         }
         List<Path> reports = reportFiles(branchDir);

@@ -330,21 +330,6 @@ class MutationStateStorageTest {
   }
 
   @Test
-  void aStateFileNamedLikeAReportNeverTriggersTheReportCleanup(@TempDir Path root)
-      throws Exception {
-    MutationReportStorageService storage = storage(root, null);
-    Path report = storage.storeReport(report("proj", "pull-12"));
-    storage.storeState("proj", "pull-12", "current.json.gz", bytes("raw".getBytes()));
-    FileTime old = FileTime.fromMillis(System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000);
-    Files.setLastModifiedTime(storage.findState("proj", "pull-12", "current.json.gz"), old);
-
-    storage.storeReport(report("proj", "main"));
-
-    assertTrue(Files.exists(report), "a fresh report stays although an old state file matches");
-    assertNotNull(storage.findState("proj", "pull-12", "current.json.gz"));
-  }
-
-  @Test
   void keepsProjectsThatSanitizeToTheSameDirectoryApart(@TempDir Path root) throws Exception {
     MutationReportStorageService storage = storage(root, null);
     storage.storeState("a:b", "main", "s.json", bytes("colon".getBytes()));

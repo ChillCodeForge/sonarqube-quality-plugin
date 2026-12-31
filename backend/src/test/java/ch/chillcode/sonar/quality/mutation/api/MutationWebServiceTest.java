@@ -285,7 +285,10 @@ class MutationWebServiceTest {
 
     for (Request bad :
         new Request[] {
-          closedRequest("main", "2026-12-01T10:00:00Z"), closedRequest("pull-7", "yesterday")
+          closedRequest("main", "2026-12-01T10:00:00Z"),
+          closedRequest("pull-7", "yesterday"),
+          closedRequest("pull-7", "2026-12-01T10:00:00"),
+          closedRequest("pull-7", "0001-01-01T00:00:00Z")
         }) {
       RecordingResponse response = new RecordingResponse();
       action.handler().handle(bad, response);
