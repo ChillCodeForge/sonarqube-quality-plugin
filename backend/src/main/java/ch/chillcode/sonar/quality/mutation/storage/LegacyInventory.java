@@ -1,12 +1,15 @@
 package ch.chillcode.sonar.quality.mutation.storage;
 
 import java.io.IOException;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Stream;
 import org.sonar.api.utils.log.Logger;
@@ -62,26 +65,60 @@ public final class LegacyInventory {
   public record Result(List<Entry> directories, boolean truncated) {}
 
   private final Path root;
+  private final int limit;
   private final List<Entry> entries = new ArrayList<>();
   private boolean truncated;
 
-  private LegacyInventory(Path root) {
+  private LegacyInventory(Path root, int limit) {
     this.root = root;
+    this.limit = limit;
+  }
+
+  private void addProjects() throws IOException {
+    try (DirectoryStream<Path> projects = Files.newDirectoryStream(root)) {
+      addEach(projects);
+    }
+  }
+
+  private void addEach(Iterable<Path> projects) {
+    for (Path project : projects) {
+      // "@" starts every root of the current layout and never a legacy project directory.
+      if (!name(project).startsWith("@") && isListed(project)) {
+        if (isFull()) {
+          truncated = true;
+          return;
+        }
+        addProject(project);
+      }
+    }
+  }
+
+  /** Directories and links are listed; files are not. */
+  private static boolean isListed(Path path) {
+    return Files.isSymbolicLink(path) || Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS);
+  }
+
+  private boolean isFull() {
+    return entries.size() >= limit;
   }
 
   static Result of(Path root) throws IOException {
-    LegacyInventory inventory = new LegacyInventory(root);
+    return of(root, MAX_ENTRIES);
+  }
+
+  /**
+   * Lists at most {@code limit} directories and stops reading at the first one beyond it, which
+   * makes the result truncated. The listed entries are sorted by name; which ones a truncated
+   * result holds follows the file system's order.
+   */
+  static Result of(Path root, int limit) throws IOException {
+    LegacyInventory inventory = new LegacyInventory(root, limit);
     if (Files.isDirectory(root)) {
-      for (Path project : children(root)) {
-        if (inventory.truncated) {
-          break;
-        }
-        // "@" starts every root of the current layout and never a legacy project directory.
-        if (!name(project).startsWith("@")) {
-          inventory.addProject(project);
-        }
-      }
+      inventory.addProjects();
     }
+    inventory.entries.sort(
+        Comparator.comparing(Entry::project)
+            .thenComparing(Entry::branch, Comparator.nullsFirst(Comparator.naturalOrder())));
     LOG.info(
         "Legacy report inventory: {} directories listed, truncated={}",
         inventory.entries.size(),
@@ -94,25 +131,31 @@ public final class LegacyInventory {
       add(Entry.of(name(project), null, Status.LINK));
       return;
     }
-    if (!Files.isDirectory(project, LinkOption.NOFOLLOW_LINKS)) {
-      return;
-    }
-    try {
-      List<Path> children = children(project);
-      List<Path> branches =
-          children.stream()
-              .filter(
-                  child ->
-                      Files.isSymbolicLink(child)
-                          || Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS))
-              .toList();
-      if (branches.isEmpty()) {
-        add(new Entry(name(project), null, Status.EMPTY, 0, 0, null, children.size()));
-      }
-      branches.forEach(branch -> addBranch(name(project), branch));
-    } catch (IOException e) {
+    try (DirectoryStream<Path> children = Files.newDirectoryStream(project)) {
+      addBranches(name(project), children);
+    } catch (IOException | DirectoryIteratorException e) {
       LOG.warn("Cannot read legacy directory {}: {}", project, e.toString());
       add(Entry.of(name(project), null, Status.UNREADABLE));
+    }
+  }
+
+  private void addBranches(String project, Iterable<Path> children) {
+    int files = 0;
+    boolean hasBranch = false;
+    for (Path child : children) {
+      if (!isListed(child)) {
+        files++;
+        continue;
+      }
+      if (isFull()) {
+        truncated = true;
+        return;
+      }
+      hasBranch = true;
+      addBranch(project, child);
+    }
+    if (!hasBranch) {
+      add(new Entry(project, null, Status.EMPTY, 0, 0, null, files));
     }
   }
 
@@ -177,10 +220,10 @@ public final class LegacyInventory {
   }
 
   private void add(Entry entry) {
-    if (entries.size() < MAX_ENTRIES) {
-      entries.add(entry);
-    } else {
+    if (isFull()) {
       truncated = true;
+    } else {
+      entries.add(entry);
     }
   }
 

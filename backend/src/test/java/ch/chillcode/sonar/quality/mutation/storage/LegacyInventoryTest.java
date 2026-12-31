@@ -10,10 +10,14 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Stream;
@@ -123,7 +127,7 @@ class LegacyInventoryTest {
         mockStatic(
             Files.class,
             invocation -> {
-              if ("list".equals(invocation.getMethod().getName())
+              if ("newDirectoryStream".equals(invocation.getMethod().getName())
                   && branch.equals(invocation.getArgument(0))) {
                 throw new IOException("unreadable");
               }
@@ -167,15 +171,115 @@ class LegacyInventoryTest {
   }
 
   @Test
-  void stopsAtTheEntryLimitAndSaysSo() throws IOException {
-    for (int i = 0; i < LegacyInventory.MAX_ENTRIES + 2; i++) {
-      Files.createDirectories(root.resolve("p_" + i));
+  void aFullListStopsReadingAndSaysItIsTruncated() throws IOException {
+    for (String branch : new String[] {"a", "b", "c"}) {
+      file("a_b/" + branch + "/current.json.gz", "x");
+    }
+    file("c_d/main/current.json.gz", "x");
+    List<Path> opened = new ArrayList<>();
+    List<Path> stated = new ArrayList<>();
+
+    LegacyInventory.Result result;
+    try (MockedStatic<Files> ignored =
+        mockStatic(
+            Files.class,
+            invocation -> {
+              String method = invocation.getMethod().getName();
+              if ("readAttributes".equals(method)) {
+                stated.add(invocation.getArgument(0));
+              }
+              if ("newDirectoryStream".equals(method) || "list".equals(method)) {
+                opened.add(invocation.getArgument(0));
+              }
+              return invocation.callRealMethod();
+            })) {
+      result = LegacyInventory.of(root, 1);
     }
 
-    LegacyInventory.Result result = storage().legacyInventory();
-
-    assertEquals(LegacyInventory.MAX_ENTRIES, result.directories().size());
     assertTrue(result.truncated());
+    assertEquals(1, result.directories().size());
+    assertEquals(1, stated.stream().filter(p -> p.endsWith("current.json.gz")).distinct().count());
+    // the storage root and one project directory, then that one branch
+    assertEquals(1, opened.stream().filter(p -> root.equals(p.getParent())).count());
+  }
+
+  @Test
+  void anExactlyFullListIsNotTruncated() throws IOException {
+    file("a_b/main/current.json.gz", "x");
+    file("c_d/main/current.json.gz", "x");
+    file("top-level-file", "x");
+    Files.createDirectories(root.resolve("@mutation-reports/p"));
+
+    LegacyInventory.Result result = LegacyInventory.of(root, 2);
+
+    assertFalse(result.truncated());
+    assertEquals(2, result.directories().size());
+  }
+
+  @Test
+  void aFullListIsTruncatedByOneMoreProject() throws IOException {
+    Files.createDirectories(root.resolve("a_b"));
+    Files.createDirectories(root.resolve("c_d"));
+
+    LegacyInventory.Result result = LegacyInventory.of(root, 1);
+
+    assertTrue(result.truncated());
+    assertEquals(1, result.directories().size());
+  }
+
+  @Test
+  void aProjectThatFailsAfterFillingTheListOnlyTruncatesIt() throws IOException {
+    file("a_b/main/current.json.gz", "x");
+    Path project = root.resolve("a_b");
+    Path branch = project.resolve("main");
+
+    LegacyInventory.Result result;
+    try (MockedStatic<Files> ignored =
+        mockStatic(
+            Files.class,
+            invocation -> {
+              if ("newDirectoryStream".equals(invocation.getMethod().getName())
+                  && project.equals(invocation.getArgument(0))) {
+                return failingAfter(branch);
+              }
+              return invocation.callRealMethod();
+            })) {
+      result = LegacyInventory.of(root, 1);
+    }
+
+    assertTrue(result.truncated());
+    assertEquals(1, result.directories().size());
+  }
+
+  /** A directory listing that yields one entry and then fails, as an I/O error midway does. */
+  private static DirectoryStream<Path> failingAfter(Path first) {
+    return new DirectoryStream<>() {
+      @Override
+      public Iterator<Path> iterator() {
+        return new Iterator<>() {
+          private boolean done;
+
+          @Override
+          public boolean hasNext() {
+            if (done) {
+              throw new DirectoryIteratorException(new IOException("midway"));
+            }
+            return true;
+          }
+
+          @Override
+          public Path next() {
+            done = true;
+            return first;
+          }
+        };
+      }
+
+      @Override
+      public void close() {
+        // nothing is open
+      }
+    };
   }
 
   @Test
@@ -190,7 +294,7 @@ class LegacyInventoryTest {
         mockStatic(
             Files.class,
             invocation -> {
-              if ("list".equals(invocation.getMethod().getName())
+              if ("newDirectoryStream".equals(invocation.getMethod().getName())
                   && bad.equals(invocation.getArgument(0))) {
                 throw new IOException("unreadable");
               }

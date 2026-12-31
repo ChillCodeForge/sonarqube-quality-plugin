@@ -294,8 +294,15 @@ class MutationBranchQuotaTest {
     assertFalse(Files.exists(next));
   }
 
+  private static long branches(Path root) throws IOException {
+    try (var entries = Files.list(root.resolve("@mutation-reports/proj"))) {
+      return entries.count();
+    }
+  }
+
+  /** A project that was far above the cap before the upgrade converges one budget per upload. */
   @Test
-  void aFullProjectRemovesAsManyExpiredBranchesAsItNeedsBeyondTheBudget(@TempDir Path root)
+  void aProjectAboveTheCapNeverRemovesMoreThanTheBudgetPerUpload(@TempDir Path root)
       throws IOException {
     MutationReportStorageService filling = storage(root, 8, 0);
     for (int i = 1; i <= 4; i++) {
@@ -304,12 +311,101 @@ class MutationBranchQuotaTest {
     MutationReportStorageService storage = storage(root, 2, 14);
     storage.setPrSweepBudget(1);
 
-    assertDoesNotThrow(() -> store(storage, "proj", "main"));
-
-    // one by the budget, then two more to get below the cap of two; the fourth stays for later
-    try (var branches = Files.list(root.resolve("@mutation-reports/proj"))) {
-      assertEquals(2, branches.count());
+    for (int left = 3; left >= 2; left--) {
+      assertThrows(
+          MutationReportStorageService.BranchLimitException.class,
+          () -> store(storage, "proj", "main"));
+      assertEquals(left, branches(root));
     }
+
+    assertDoesNotThrow(() -> store(storage, "proj", "main"));
+    assertEquals(2, branches(root));
+  }
+
+  @Test
+  void aProjectAboveTheCapKeepsEverythingAndStaysWritableWithTheCleanupOff(@TempDir Path root)
+      throws IOException {
+    MutationReportStorageService filling = storage(root, 8, 0);
+    for (int i = 1; i <= 3; i++) {
+      age(store(filling, "proj", "pull-" + i), 100 * DAY);
+    }
+    MutationReportStorageService lowered = storage(root, 1, 0);
+
+    assertDoesNotThrow(() -> store(lowered, "proj", "pull-1"));
+    assertThrows(
+        MutationReportStorageService.BranchLimitException.class,
+        () -> store(lowered, "proj", "main"));
+    assertEquals(3, branches(root));
+    assertDoesNotThrow(() -> store(storage(root, 4, 0), "proj", "main"));
+  }
+
+  @Test
+  void aRemovalThatFailsUsesUpTheBudgetToo(@TempDir Path root) throws IOException {
+    MutationReportStorageService storage = storage(root, 8, 14);
+    Path stuck = store(storage, "proj", "pull-1");
+    Path next = store(storage, "proj", "pull-2");
+    age(stuck, 100 * DAY);
+    age(next, 100 * DAY);
+    storage.setPrSweepBudget(1);
+
+    try (MockedStatic<Files> ignored = failing("deleteIfExists", stuck)) {
+      store(storage, "proj", "main");
+    }
+
+    assertTrue(Files.exists(stuck));
+    assertTrue(Files.exists(next));
+  }
+
+  @Test
+  void aDeleteKeepsTheProjectDirectoryForALegacyMoveInFlight(@TempDir Path root)
+      throws IOException {
+    MutationReportStorageService storage = storage(root, 8, 14);
+    store(storage, "proj", "other");
+    Path legacy = root.resolve("proj/main/current.json.gz");
+    Files.createDirectories(legacy.getParent());
+    Files.writeString(legacy, "legacy");
+    MutationReportStorageService moving =
+        new MutationReportStorageService(config(root, 8, 14)) {
+          @Override
+          void beforeLegacyMove(Path from, Path to) {
+            try {
+              storage.deleteReport("proj", "other"); // another process: no shared lock
+            } catch (IOException e) {
+              throw new java.io.UncheckedIOException(e);
+            }
+          }
+        };
+
+    moving.loadReport("proj", "main");
+
+    assertTrue(Files.exists(root.resolve("@mutation-reports/proj/main/current.json.gz")));
+  }
+
+  /** A move that fails while the legacy data is still there must not let a new report shadow it. */
+  @Test
+  void aLegacyMoveThatLosesItsTargetFailsTheUploadInsteadOfShadowing(@TempDir Path root)
+      throws IOException {
+    Path legacy = root.resolve("proj/main/current.json.gz");
+    Files.createDirectories(legacy.getParent());
+    Files.writeString(legacy, "legacy");
+    Path target = root.resolve("@mutation-reports/proj/main");
+    MutationReportStorageService storage = storage(root, 8, 14);
+
+    try (MockedStatic<Files> ignored =
+        mockStatic(
+            Files.class,
+            invocation -> {
+              if ("move".equals(invocation.getMethod().getName())
+                  && target.equals(invocation.getArgument(1))) {
+                throw new java.nio.file.NoSuchFileException(target.toString());
+              }
+              return invocation.callRealMethod();
+            })) {
+      assertThrows(java.nio.file.NoSuchFileException.class, () -> store(storage, "proj", "main"));
+    }
+
+    assertTrue(Files.exists(legacy));
+    assertFalse(Files.exists(target));
   }
 
   @Test

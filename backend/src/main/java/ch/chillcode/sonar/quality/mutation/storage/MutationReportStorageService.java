@@ -696,7 +696,7 @@ public class MutationReportStorageService {
     Path branchDir = branchDir(report.getProject(), report.getBranch());
     Path projectDir = branchDir.getParent();
     synchronized (projectLockOf(projectDir)) {
-      sweepPrReports(projectDir, branchDir, prSweepBudget);
+      sweepPrReports(projectDir, branchDir);
       checkBranchLimit(projectDir, branchDir);
       synchronized (lockOf(branchDir)) {
         beforeToolLimitCheck(branchDir);
@@ -711,8 +711,9 @@ public class MutationReportStorageService {
   }
 
   /**
-   * Refuses a report that would give the project more than its cap of branches with reports. A full
-   * project first removes as many further expired pull request branches as it needs for this one.
+   * Refuses a report that would give the project more than its cap of branches with reports. It
+   * removes nothing: a project far above the cap gets below it over several uploads, each with one
+   * sweep budget, while its existing branches stay writable.
    */
   private void checkBranchLimit(Path projectDir, Path branchDir) throws IOException {
     if (!reportFiles(branchDir).isEmpty()) {
@@ -723,9 +724,6 @@ public class MutationReportStorageService {
       if (holdsReports(other)) {
         held++;
       }
-    }
-    if (held >= maxBranchesPerProject) {
-      held -= sweepPrReports(projectDir, branchDir, held - maxBranchesPerProject + 1);
     }
     if (held >= maxBranchesPerProject) {
       throw new BranchLimitException(
@@ -747,31 +745,31 @@ public class MutationReportStorageService {
   }
 
   /**
-   * Removes the reports of up to {@code budget} of the project's pull request branches ({@code
-   * pull-<n>} or {@code PR-<n>}, in any case) whose newest report is older than {@code
-   * chillcode.mutation.retention.prDays} days ({@code 0} disables the removal), and returns how
-   * many it removed. Only this project's directory below {@link #REPORT_ROOT} is entered: other
-   * projects, legacy directories and state files are never touched, links are not followed, and
-   * neither is {@code inUse}, the branch being uploaded. A branch that cannot be checked or removed
-   * is logged and left; the upload goes on. The project directory stays, so a legacy move into it
-   * that runs at the same time keeps its target.
+   * Removes the reports of up to {@link #PR_SWEEP_BUDGET} of the project's pull request branches
+   * ({@code pull-<n>} or {@code PR-<n>}, in any case) whose newest report is older than {@code
+   * chillcode.mutation.retention.prDays} days ({@code 0} disables the removal). This is the only
+   * automatic removal of one upload, and a removal that fails uses up its share of the budget. Only
+   * this project's directory below {@link #REPORT_ROOT} is entered: other projects, legacy
+   * directories and state files are never touched, links are not followed, and neither is {@code
+   * inUse}, the branch being uploaded. A branch that cannot be checked or removed is logged and
+   * left; the upload goes on.
    */
-  private int sweepPrReports(Path projectDir, Path inUse, int budget) {
+  private void sweepPrReports(Path projectDir, Path inUse) {
     if (prRetentionDays == 0) {
-      return 0;
+      return;
     }
     long cutoff = clock.millis() - prRetentionDays * DAY_MILLIS;
-    int removed = 0;
+    int budget = prSweepBudget;
     List<Path> branches;
     try {
       branches = branchDirs(projectDir);
     } catch (IOException e) {
       LOG.warn("Cannot sweep pull request reports of {}: {}", projectDir, e.toString());
-      return 0;
+      return;
     }
     for (Path branchDir : branches) {
-      if (removed == budget) {
-        break;
+      if (budget == 0) {
+        return;
       }
       if (branchDir.equals(inUse)
           || !PR_BRANCH.matcher(branchDir.getFileName().toString()).matches()) {
@@ -780,9 +778,9 @@ public class MutationReportStorageService {
       synchronized (lockOf(branchDir)) {
         try {
           if (expired(reportFiles(branchDir), cutoff)) {
+            budget--;
             deleteReportFiles(branchDir);
-            removeEmptyDirectories(List.of(branchDir.resolve(TOOLS_DIR), branchDir));
-            removed++;
+            removeEmptyDirectories(branchDir);
             LOG.info("Removed expired pull request mutation reports {}", branchDir);
           }
         } catch (IOException e) {
@@ -790,7 +788,6 @@ public class MutationReportStorageService {
         }
       }
     }
-    return removed;
   }
 
   /** True iff there is a report and every one is older than {@code cutoff}. */
@@ -1007,7 +1004,10 @@ public class MutationReportStorageService {
       beforeLegacyMove(legacy, dir);
       try {
         Files.move(legacy, dir, StandardCopyOption.ATOMIC_MOVE);
-      } catch (NoSuchFileException movedMeanwhile) {
+      } catch (NoSuchFileException e) {
+        if (Files.exists(legacy, LinkOption.NOFOLLOW_LINKS)) {
+          throw e; // the data is still there: fail rather than let a new report shadow it
+        }
         return; // the Compute Engine, another process, moved it first
       }
       LOG.info("Moved legacy mutation reports {} to {}", legacy, dir);
@@ -1182,17 +1182,16 @@ public class MutationReportStorageService {
     }
   }
 
+  /**
+   * Removes the emptied tools and branch directory. The project directory stays: a legacy move,
+   * also one of the Compute Engine process, may be about to rename into it.
+   */
   private static void removeEmptyDirectories(Path branchDir) {
-    removeEmptyDirectories(List.of(branchDir.resolve(TOOLS_DIR), branchDir, branchDir.getParent()));
-  }
-
-  /** Removes the directories in order, up to the first one that still holds something. */
-  private static void removeEmptyDirectories(List<Path> dirs) {
-    for (Path dir : dirs) {
+    for (Path dir : List.of(branchDir.resolve(TOOLS_DIR), branchDir)) {
       try {
         Files.deleteIfExists(dir);
       } catch (IOException notEmpty) {
-        return; // a directory that still holds something stays, and so do its parents
+        return; // a directory that still holds something stays, and so does its parent
       }
     }
   }

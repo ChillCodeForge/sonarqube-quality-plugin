@@ -470,8 +470,7 @@ class MutationToolReportsTest {
     assertFalse(Files.exists(py));
     assertNull(storage.loadReport("proj", "main"));
     assertFalse(Files.exists(root.resolve("proj")), "the legacy directory was moved");
-    assertFalse(
-        Files.exists(root.resolve("@mutation-reports/proj")), "empty directories are removed");
+    assertFalse(Files.exists(root.resolve("@mutation-reports/proj/main")), "the branch is removed");
   }
 
   @Test
