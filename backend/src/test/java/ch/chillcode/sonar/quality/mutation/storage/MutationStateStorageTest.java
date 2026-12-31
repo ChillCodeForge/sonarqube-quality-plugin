@@ -319,7 +319,7 @@ class MutationStateStorageTest {
       Files.setLastModifiedTime(storage.findState("proj", "pull-12", name), old);
     }
 
-    assertDoesNotThrow(storage::cleanupOldPRReports);
+    storage.deleteClosedPullRequest("proj", "pull-12", java.time.Instant.EPOCH);
 
     assertFalse(Files.exists(report));
     assertArrayEquals(
@@ -327,21 +327,6 @@ class MutationStateStorageTest {
     assertArrayEquals(
         "raw".getBytes(),
         Files.readAllBytes(storage.findState("proj", "pull-12", "current.json.gz")));
-  }
-
-  @Test
-  void aStateFileNamedLikeAReportNeverTriggersTheReportCleanup(@TempDir Path root)
-      throws Exception {
-    MutationReportStorageService storage = storage(root, null);
-    Path report = storage.storeReport(report("proj", "pull-12"));
-    storage.storeState("proj", "pull-12", "current.json.gz", bytes("raw".getBytes()));
-    FileTime old = FileTime.fromMillis(System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000);
-    Files.setLastModifiedTime(storage.findState("proj", "pull-12", "current.json.gz"), old);
-
-    storage.cleanupOldPRReports();
-
-    assertTrue(Files.exists(report), "a fresh report stays although an old state file matches");
-    assertNotNull(storage.findState("proj", "pull-12", "current.json.gz"));
   }
 
   @Test

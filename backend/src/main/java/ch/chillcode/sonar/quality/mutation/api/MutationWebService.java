@@ -7,6 +7,7 @@ import ch.chillcode.sonar.quality.mutation.parser.MutationReportAggregator;
 import ch.chillcode.sonar.quality.mutation.parser.MutationReportGuard;
 import ch.chillcode.sonar.quality.mutation.parser.MutationReportParser;
 import ch.chillcode.sonar.quality.mutation.parser.MutationReportRejectedException;
+import ch.chillcode.sonar.quality.mutation.storage.LegacyInventory;
 import ch.chillcode.sonar.quality.mutation.storage.MutationReportStorageService;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -22,6 +23,9 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
@@ -38,6 +42,8 @@ public class MutationWebService implements WebService {
   // constants keep the web-service description and the JSON responses in sync.
   static final String PARAM_PROJECT_KEY = "projectKey";
   static final String PARAM_BRANCH = "branch";
+  static final String PARAM_CLOSED_AT = "closedAt";
+  private static final Instant EARLIEST_CLOSING = Instant.parse("2000-01-01T00:00:00Z");
   static final String PARAM_REPORT = "report";
   static final String PARAM_NAME = "name";
   static final String PARAM_STATE = "state";
@@ -165,6 +171,29 @@ public class MutationWebService implements WebService {
         .setSince("1.2")
         .setDescription("Only this tool's report (default: every tool's)");
 
+    // Cleanup the CI triggers: only it knows whether a pull request is closed
+    NewAction closedAction =
+        controller
+            .createAction("delete_closed_pull_request")
+            .setDescription(
+                "Delete the mutation reports of a closed pull request, once it was closed and"
+                    + " last uploaded longer ago than chillcode.mutation.retention.prDays")
+            .setSince("1.4")
+            .setPost(true)
+            .setHandler(this::handleDeleteClosedPullRequest);
+
+    closedAction.createParam(PARAM_PROJECT_KEY).setRequired(true).setDescription(DESC_PROJECT_KEY);
+
+    closedAction
+        .createParam(PARAM_BRANCH)
+        .setRequired(true)
+        .setDescription("Pull request branch, pull-<n> or PR-<n>");
+
+    closedAction
+        .createParam(PARAM_CLOSED_AT)
+        .setRequired(true)
+        .setDescription("When the pull request was closed, such as 2026-12-01T10:00:00Z");
+
     // SVG badge (shields.io style) - SonarQube's own project badge
     // endpoint only accepts a fixed whitelist of core metrics and
     // rejects custom ones like mutation_score with HTTP 400 ("Value
@@ -235,6 +264,16 @@ public class MutationWebService implements WebService {
         .setDescription(DESC_PROJECT_KEY);
     stateDeleteAction.createParam(PARAM_BRANCH).setRequired(false).setDescription(DESC_BRANCH);
     stateDeleteAction.createParam(PARAM_NAME).setRequired(true).setDescription(DESC_STATE_NAME);
+
+    controller
+        .createAction("legacy_inventory")
+        .setDescription(
+            "List the report directories still in the layout of plugin 1.2.0 and older. Read-only:"
+                + " nothing is moved or removed. Requires the global 'Administer System'"
+                + " permission.")
+        .setSince("1.4")
+        .setResponseExample(example("legacy_inventory.json"))
+        .setHandler(this::handleLegacyInventory);
 
     controller.done();
   }
@@ -336,7 +375,8 @@ public class MutationWebService implements WebService {
       }
     } catch (MutationReportRejectedException e) {
       reject(response, projectKey, branch, e.getMessage());
-    } catch (MutationReportStorageService.ToolLimitException e) {
+    } catch (MutationReportStorageService.ToolLimitException
+        | MutationReportStorageService.BranchLimitException e) {
       writeText(response, 413, "Payload Too Large: " + e.getMessage());
     } catch (IOException e) {
       writeText(response, 400, BAD_REQUEST + e.getMessage());
@@ -499,6 +539,48 @@ public class MutationWebService implements WebService {
     }
   }
 
+  private void handleDeleteClosedPullRequest(Request request, Response response) throws Exception {
+    String projectKey = authorizedScanProject(request, response);
+    if (projectKey == null) {
+      return;
+    }
+    String branch = request.mandatoryParam(PARAM_BRANCH);
+    if (!MutationReportStorageService.isPullRequestBranch(branch)) {
+      writeText(response, 400, BAD_REQUEST + "branch must be pull-<n> or PR-<n>");
+      return;
+    }
+    Instant closedAt = closingTime(request.mandatoryParam(PARAM_CLOSED_AT));
+    if (closedAt == null) {
+      writeText(
+          response, 400, BAD_REQUEST + "closedAt must be a time such as 2026-12-01T10:00:00Z");
+      return;
+    }
+
+    MutationReportStorageService.ClosedCleanup result =
+        storage.deleteClosedPullRequest(projectKey, branch, closedAt);
+
+    try (JsonWriter json = response.newJsonWriter()) {
+      json.beginObject()
+          .prop(PROP_STATUS, result.name().toLowerCase(Locale.ROOT))
+          .prop(PROP_PROJECT_KEY, projectKey)
+          .prop(PROP_BRANCH, branch)
+          .endObject();
+    }
+  }
+
+  /**
+   * The time with its zone, or {@code null} when it is none or lies before 2000: clients send dates
+   * such as year 1 for "not set", which must not read as "closed long ago".
+   */
+  private static Instant closingTime(String value) {
+    try {
+      Instant time = OffsetDateTime.parse(value).toInstant();
+      return time.isBefore(EARLIEST_CLOSING) ? null : time;
+    } catch (DateTimeParseException e) {
+      return null;
+    }
+  }
+
   /**
    * The caller's project, after checking it may execute analysis there; {@code null} when the
    * answer (401/403) has been written. Every write ({@code upload}, {@code delete} and the state
@@ -636,6 +718,31 @@ public class MutationWebService implements WebService {
           .prop(PROP_BRANCH, branch)
           .prop(PARAM_NAME, name)
           .endObject();
+    }
+  }
+
+  /** Directory names are the server's own data, so only a system administrator may list them. */
+  private void handleLegacyInventory(Request request, Response response) throws Exception {
+    if (!SystemAdminPermission.authorize(request.localConnector(), response)) {
+      return;
+    }
+    LegacyInventory.Result inventory = storage.legacyInventory();
+    try (JsonWriter json = response.newJsonWriter()) {
+      json.beginObject().prop("truncated", inventory.truncated()).name("directories").beginArray();
+      for (LegacyInventory.Entry entry : inventory.directories()) {
+        json.beginObject()
+            .prop("project", entry.project())
+            .prop(PROP_BRANCH, entry.branch())
+            .prop(PROP_STATUS, entry.status().name())
+            .prop("reportFiles", entry.reportFiles())
+            .prop("reportBytes", entry.reportBytes())
+            .prop(
+                "newestReportAt",
+                entry.newestReportAt() == null ? null : entry.newestReportAt().toString())
+            .prop("otherEntries", entry.otherEntries())
+            .endObject();
+      }
+      json.endArray().endObject();
     }
   }
 

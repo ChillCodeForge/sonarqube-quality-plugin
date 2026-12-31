@@ -183,4 +183,44 @@ class MutationStateDeleteTest {
     assertEquals(400, call(storage, request(ADMIN, branch, "pit-history.bin")).status());
     assertTrue(Files.exists(state("main", "pit-history.bin")));
   }
+
+  private RecordingResponse inventory(LocalConnector connector) throws Exception {
+    Request request = mock(Request.class);
+    when(request.localConnector()).thenReturn(connector);
+    WebService.Context context = new WebService.Context();
+    new MutationWebService(new MutationReportParser(), storage).define(context);
+    RecordingResponse response = new RecordingResponse();
+    context
+        .controller("api/chillcode_mutation")
+        .action("legacy_inventory")
+        .handler()
+        .handle(request, response);
+    return response;
+  }
+
+  @Test
+  void anAdminReadsTheLegacyInventory() throws Exception {
+    Files.createDirectories(root.resolve("a_b/main"));
+    Files.writeString(root.resolve("a_b/main/current.json.gz"), "x");
+    Files.createDirectories(root.resolve("c_d/main"));
+
+    RecordingResponse response = inventory(ADMIN);
+
+    assertTrue(response.body().contains("\"project\":\"a_b\""), response.body());
+    assertTrue(response.body().contains("\"status\":\"NO_OWNER\""), response.body());
+    assertTrue(response.body().contains("\"newestReportAt\":\"2"), response.body());
+  }
+
+  @Test
+  void theLegacyInventoryIsRefusedWithoutAdminPermission() throws Exception {
+    Files.createDirectories(root.resolve("a_b/main"));
+
+    RecordingResponse scanner = inventory(caller("\"scan\""));
+    RecordingResponse anonymous = inventory(LocalConnectors.anonymous());
+
+    assertEquals(403, scanner.status());
+    assertEquals(401, anonymous.status());
+    assertFalse(scanner.body().contains("a_b"), scanner.body());
+    assertFalse(anonymous.body().contains("a_b"), anonymous.body());
+  }
 }

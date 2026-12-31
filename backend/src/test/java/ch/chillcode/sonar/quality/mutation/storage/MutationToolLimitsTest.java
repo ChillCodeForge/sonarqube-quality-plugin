@@ -560,33 +560,14 @@ class MutationToolLimitsTest {
     Path dirName = oldToolWithFreshDecoy(storage, root, "pull-3", "tools/dir.json.gz/");
     Path legacyDir = oldToolWithFreshDecoy(storage, root, "pull-4", "current.json.gz/");
 
-    storage.cleanupOldPRReports();
+    for (int pull = 1; pull <= 4; pull++) {
+      storage.deleteClosedPullRequest("proj", "pull-" + pull, java.time.Instant.EPOCH);
+    }
 
     for (Path tool : List.of(other, badName, dirName, legacyDir)) {
       assertFalse(Files.exists(tool), tool.toString());
     }
     assertTrue(Files.exists(root.resolve("@mutation-reports/proj/pull-1/other/x.json.gz")));
     assertTrue(Files.exists(root.resolve("@mutation-reports/proj/pull-2/tools/_x.json.gz")));
-  }
-
-  /**
-   * Without the {@code @} guard, the walk over legacy directories would take {@code @ci-handoff}
-   * for a project and delete its old {@code pull-3} file.
-   */
-  @Test
-  void pullRequestCleanupNeverActsOnAnAtRoot(@TempDir Path root) throws IOException {
-    MutationReportStorageService storage = storage(root);
-    Path foreign = root.resolve("@ci-handoff/pull-3/current.json.gz");
-    Files.createDirectories(foreign.getParent());
-    Files.writeString(foreign, "x");
-    setAge(foreign, 30 * DAY);
-    NormalizedMutationReport fresh = parsed(PIT, "_ci-handoff", "pull-3");
-    Path real = storage.storeReport(fresh);
-
-    storage.cleanupOldPRReports();
-
-    assertTrue(Files.exists(real));
-    assertTrue(Files.exists(foreign));
-    assertNotNull(storage.loadReport("_ci-handoff", "pull-3"));
   }
 }

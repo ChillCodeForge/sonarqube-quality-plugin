@@ -424,26 +424,4 @@ class MutationReportLayoutTest {
     assertEquals(List.of(2, 1), totals(storage, "proj", "main"));
     assertFalse(Files.exists(root.resolve("proj")));
   }
-
-  // ---- pull request cleanup over both layouts ----
-
-  @Test
-  void pullRequestCleanupCoversLegacyDirectoriesNotMovedYet() throws IOException {
-    MutationReportStorageService storage = storage();
-    Path legacy = writeLegacy("proj", "pull-9", 1);
-    Files.setLastModifiedTime(
-        legacy,
-        java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 3L * 86_400_000L));
-    Path shared = writeLegacy("a:b", "pull-9", 1);
-    Files.setLastModifiedTime(
-        shared,
-        java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 3L * 86_400_000L));
-    Path fresh = writeLegacy("proj", "pull-10", 1);
-
-    storage.cleanupOldPRReports();
-
-    assertFalse(Files.exists(legacy));
-    assertFalse(Files.exists(shared));
-    assertTrue(Files.exists(fresh));
-  }
 }

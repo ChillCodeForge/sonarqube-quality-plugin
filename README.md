@@ -43,7 +43,7 @@ cd ../backend
 mvn clean verify package
 ```
 
-The artifact is `backend/target/sonarqube-quality-plugin-1.3.0.jar`.
+The artifact is `backend/target/sonarqube-quality-plugin-1.4.0.jar`.
 
 ## Install or upgrade
 
@@ -78,8 +78,9 @@ Set these in `conf/sonar.properties`:
 |---|---|---|
 | `chillcode.mutation.storage` | `/opt/sonarqube/mutation-reports` | Where the upload API stores reports. The measure computer always reads the default path, so moving it stops measures being published. |
 | `chillcode.mutation.maxReportSize` | `52428800` (50 MB) | Largest decompressed upload, in bytes. |
-| `chillcode.mutation.retention.prDays` | `14` | Read, but nothing runs the pull-request report cleanup yet, so it has no effect. |
-| `chillcode.mutation.maxToolsPerBranch` | `8` | Most tool reports one branch may hold (stale ones and a legacy report included). An upload under a new tool name beyond it answers 413 and stores nothing; replacing an existing tool is always allowed, also after the value was lowered below the stored count. Reads load at most this many reports, the newest first; the measures of an analysis read the same setting. A value below 1 falls back to the default (logged). |
+| `chillcode.mutation.retention.prDays` | `14` | Days a closed pull request keeps its reports at least, see "Branch cap and pull request cleanup". `0` keeps everything; a negative value falls back to the default (logged). |
+| `chillcode.mutation.maxBranchesPerProject` | `64` | Most branches of one project that may hold reports. An upload that would open one more answers 413 and stores nothing; uploads to a branch that already has a report are not limited by it, also after the value was lowered. A value below 1 falls back to the default (logged). |
+| `chillcode.mutation.maxToolsPerBranch` | `8` | Most tool reports one branch may hold (stale ones and a legacy report included). An upload under a new tool name beyond it answers 413 and stores nothing; replacing an existing tool is always allowed, also after the value was lowered below the stored count. Reads load at most this many reports, the newest first; the measures of an analysis read the same key from the analysis settings (see "Checking the tool cap in the Compute Engine"). A value below 1 falls back to the default (logged). |
 | `chillcode.mutation.toolRetentionDays` | `14` | How many days a tool's report may be older than the branch's newest tool report and still count in the aggregate (see "Reports per tool"). |
 | `chillcode.mutation.state.maxSize` | `67108864` (64 MiB) | Largest raw mutation-state file `state_upload` accepts, in bytes. Larger uploads answer 413 and keep the stored file. |
 | `chillcode.mutation.state.maxFilesPerProject` | `128` | Most state files one project may hold, over all branches and names. A `state_upload` under a new (branch, name) beyond it answers 413 and stores nothing; replacing an existing file never fails on this limit. A value below 1 falls back to the default (logged). |
@@ -220,7 +221,7 @@ A branch keeps one report per mutation tool, so a repository whose CI uploads tw
 - `download`, `summary`, `status`, `badge` and the Sonar measures read the aggregate of the branch's tools: files and mutants side by side (a file reported by two tools becomes one row with both tools' mutants and the alphabetically first language they give it, whatever order they uploaded in), counts summed and the score recomputed over all mutants with the same formula as a single tool's. A single tool reads exactly as before. `summary` adds a per-tool breakdown `tools` (tool name, report tool, language, `updatedAt`, score and counts per tool); with several tools its `tool` and `language` list the distinct values, comma-separated.
 - Stale tools: a tool report stored more than `chillcode.mutation.toolRetentionDays` (default 14) days before the branch's newest tool report is ignored by all reads but kept on disk, so a tool that stopped uploading drops out of the numbers instead of freezing them. It counts again with its next upload. To remove it at once, call `delete` with its `tool`.
 - Legacy single reports (plugin 1.1.0 and older, `current.json.gz` in the branch directory) are read as one tool under their derived name until that tool uploads again, which removes the legacy file. An unreadable report file is skipped with a warning.
-- `delete` without `tool` removes every tool report of the branch (the legacy one included); with `tool` only that tool's. Pull-request report directories (`pull-<n>`/`PR-<n>`) are not removed automatically: the plugin contains a cleanup for them (it would remove all tool reports of such a branch once its newest one is older than `chillcode.mutation.retention.prDays`, cover `@mutation-reports` and the legacy directories not moved yet, and never enter another root whose name starts with `@`), but nothing runs it today.
+- `delete` without `tool` removes every tool report of the branch (the legacy one included); with `tool` only that tool's. Reports of closed pull requests are removed only by `delete_closed_pull_request`, see "Branch cap and pull request cleanup".
 
 ### Storage layout
 
@@ -228,7 +229,58 @@ Reports live under `<storage>/@mutation-reports/<project>/<branch>/`. Project ke
 
 Plugin 1.2.0 and older kept reports in `<storage>/<project>/<branch>/`, with every character outside `[a-zA-Z0-9._-]` replaced by `_`, so different keys could share one directory. After the upgrade, a legacy directory is used only by the one key that provably owns it: both project key and branch consist of letters, digits, `.` and `-` only (no `_`). Such a value keeps every character under the old replacement, and any other value with the same directory name would have needed a kept character at each position, so it is the same value. Every live project key and the branch `main` qualify. On its first access (any read, upload, delete or the measures of an analysis), that legacy branch directory is moved to its new place with one atomic rename under the branch lock: a crash leaves the old or the new directory, and the next access completes the move. A symbolic link, or a directory below one, is never moved. If the new directory already exists, it wins and the legacy one is left alone.
 
-Legacy data of any other key (for example a project key with `_` or `:`, or a branch like `feature/x`) is never read, moved or deleted through that key; it stays on disk until removed by hand (the pull-request report cleanup is not run today, so this holds for old `pull-<n>`/`PR-<n>` directories too). Such a key starts empty, and its next upload creates its report in the new layout.
+Legacy data of any other key (for example a project key with `_` or `:`, or a branch like `feature/x`) is never read, moved or deleted through that key; it stays on disk until removed by hand (`delete_closed_pull_request` never enters a legacy directory, so this holds for old `pull-<n>`/`PR-<n>` directories too). Such a key starts empty, and its next upload creates its report in the new layout.
+
+### Branch cap and pull request cleanup
+
+Each project may hold reports for at most `chillcode.mutation.maxBranchesPerProject` branches (default 64). `delete` without `tool` frees a branch's slot.
+
+An upload removes nothing: the plugin cannot know whether a pull request is open, and the reports of an open one are kept however old they are. Cleanup needs a caller that does know, normally a CI job that asks the Git server:
+
+`POST api/chillcode_mutation/delete_closed_pull_request?projectKey=<key>&branch=pull-<n>&closedAt=<time>` (Execute Analysis on the project)
+
+`closedAt` is when the pull request was merged or closed, with a zone, such as `2026-12-01T10:00:00Z`; times before 2000 count as not set. Send it only for a pull request the Git server currently reports as closed; if the state cannot be determined, do not call. The reports are removed only if `closedAt` and the branch's newest report are both older than `chillcode.mutation.retention.prDays` days. The answer's `status` says what happened:
+
+| `status` | Meaning |
+|---|---|
+| `deleted` | The branch's report files were removed. There is no undo. |
+| `recent` | Closed or uploaded within the retention; nothing was removed. |
+| `no_report` | The current layout holds no report for this branch; nothing was removed. |
+| `retention_off` | `prDays` is `0`; nothing was removed. |
+
+`branch` must be `pull-<n>` or `PR-<n>` (in any case), otherwise 400, also for a `closedAt` that is no time, has no zone or lies before 2000. Legacy directories and mutation state are never touched.
+
+**Nothing calls this action yet.** Until a CI job does, pull request reports accumulate and count toward the cap. A project that holds the cap or more keeps its existing branches writable and answers 413 only for new ones; free slots with `delete`, this action, or a higher `chillcode.mutation.maxBranchesPerProject`.
+
+### Legacy directory inventory
+
+`GET api/chillcode_mutation/legacy_inventory` lists what is left of the old layout. It needs the global "Administer System" permission (401 anonymous, 403 otherwise) and changes nothing on disk. Each entry has the directory names as they are on disk (never a guessed project key or branch), the number, bytes and newest time of its reports, the number of other entries, and a `status`:
+
+| Status | Meaning |
+|---|---|
+| `NO_OWNER` | A name holds a character the old sanitizer replaced, so no key owns the directory. |
+| `MOVES_ON_ACCESS` | The key and branch of the same names own it; their next access moves it. Whether such a project exists is not checked. |
+| `SHADOWED` | Owned, but the current layout already has that branch, so it is not read while that branch exists. After a `delete` or `delete_closed_pull_request` removes the branch, the next access moves the old reports back. |
+| `EMPTY` | A project directory without a branch directory. |
+| `LINK` | A symbolic link, not followed. |
+| `UNREADABLE` | The plugin could not read it. |
+
+The list stops at 1000 entries and then says `truncated: true`. The plugin has no action that removes a legacy directory. Removal stays a manual step of the host's owner, who maps the storage path on the host themselves.
+
+### Checking the tool cap in the Compute Engine
+
+The web service reads `chillcode.mutation.maxToolsPerBranch` from the server configuration, the measure computer from the analysis settings. The unit tests cover what the computer does with the value, not whether SonarQube passes a `sonar.properties` value to the Compute Engine. To check that once, on a test instance only:
+
+1. With the default cap, upload two reports under different tool names with different mutant counts to one branch of a test project.
+2. Set `chillcode.mutation.maxToolsPerBranch=1` in `conf/sonar.properties` and restart the test instance.
+3. `summary` now reports only the newest tool's `totalMutants`.
+4. Run a branch analysis of the same branch (not a pull request, and without `sonar.chillcode.mutationReport`, which bypasses the stored reports) and read the measure `mutation_total`. The newest tool's count means the Compute Engine sees the setting; the sum of both means it uses the default. Then restore the setting and restart.
+
+### Upgrading to 1.4.0
+
+One behaviour is new for existing data: **new branches can be refused.** A project that holds 64 report branches answers 413 for a further one. The upgrade deletes no report.
+
+A push to `main` runs the deployment and restarts SonarQube, so check this **before the merge**: on the storage volume, count the directories in each `@mutation-reports/<project>/`. For a project at or near 64, set a higher `chillcode.mutation.maxBranchesPerProject` in `conf/sonar.properties` first, or delete branches that are no longer needed. The plugin has no action that lists the current layout; `legacy_inventory` covers only the old one.
 
 ## Mutation state (incremental runs)
 
@@ -236,7 +288,7 @@ Incremental mutation runs keep a tool-native state file between runs, for exampl
 
 - `name` is one file name matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; anything else, including path separators, `..` or a leading dot, answers 400.
 - An upload replaces only the file with the same project, branch and name, atomically: a reader sees the old or the new file, never a mix. Other branches and names are untouched.
-- Files live under `<storage>/@mutation-state/<project>/<branch>/<name>` (with the default storage `/opt/sonarqube/mutation-reports/@mutation-state/...`). Project key and branch are encoded injectively, like the CI handoff's project directory: letters, digits, `.` and `-` stay, every other UTF-8 byte (including `_`) becomes `_` plus two hex digits, so `a:b`/`a_b` and `feature/x`/`feature_x` never share a file. Empty, dot-only or over-long values (encoded segment above 255 characters), and values with a lone UTF-16 surrogate (which has no UTF-8 form), answer 400. Deleting the branch's report (`delete`) or the pull-request report cleanup never removes state files.
+- Files live under `<storage>/@mutation-state/<project>/<branch>/<name>` (with the default storage `/opt/sonarqube/mutation-reports/@mutation-state/...`). Project key and branch are encoded injectively, like the CI handoff's project directory: letters, digits, `.` and `-` stay, every other UTF-8 byte (including `_`) becomes `_` plus two hex digits, so `a:b`/`a_b` and `feature/x`/`feature_x` never share a file. Empty, dot-only or over-long values (encoded segment above 255 characters), and values with a lone UTF-16 surrogate (which has no UTF-8 form), answer 400. Deleting the branch's report (`delete` or `delete_closed_pull_request`) never removes state files.
 - `state_download` streams the stored bytes as `application/octet-stream` with their SHA-256 in the `X-Content-SHA256` header, or answers 404.
 - The upload streams to a temporary file. Above `chillcode.mutation.state.maxSize` (default 64 MiB) it answers 413 and leaves no partial file.
 - Quota per project, over all its branches and names: at most `chillcode.mutation.state.maxFilesPerProject` files (default 128) and `chillcode.mutation.state.maxBytesPerProject` bytes (default 1 GiB). An upload that would exceed either answers 413 (`Payload Too Large`, the message names the limit and its setting), stores nothing and leaves no temporary file. Replacing an existing project/branch/name counts with its new size minus the old one and never fails on the file count, so a nightly run can always refresh its own state within the byte limit. Check and write happen under one per-project lock, so two parallel uploads cannot both take the last slot.
@@ -305,6 +357,7 @@ Limits (each answered 413, nothing partial is kept): one file at most `chillcode
 | `GET /api/chillcode_mutation/badge?projectKey={key}&branch={branch}` | Return a mutation-score SVG badge. |
 | `POST /api/chillcode_mutation/state_upload?projectKey={key}&branch={branch}&name={name}` | Store a raw mutation-tool state file (multipart part `state`) byte for byte, replacing only the same project, branch and name. Requires "Execute Analysis" on the project. |
 | `GET /api/chillcode_mutation/state_download?projectKey={key}&branch={branch}&name={name}` | Return the stored state file as `application/octet-stream` with header `X-Content-SHA256`; 404 when absent. Requires "Execute Analysis" on the project. |
+| `POST /api/chillcode_mutation/delete_closed_pull_request?projectKey={key}&branch=pull-{n}&closedAt={time}` | Delete the reports of a closed pull request after the retention. Requires "Execute Analysis" on the project. |
 | `POST /api/chillcode_mutation/state_delete?projectKey={key}&branch={branch}&name={name}` | Delete one stored state file and the branch and project directories this empties; 404 when absent, 400 for an invalid name, project key or branch. Requires the global "Administer System" permission. |
 | `POST /api/chillcode_ci/handoff_upload?projectKey={key}&commit={sha}&name={name}` | Store a CI handoff file (`file` is required multipart data). Answers `name`, `size`, `sha256`, `expiresAt`. Requires Execute Analysis on the project. |
 | `GET /api/chillcode_ci/handoff_download?projectKey={key}&commit={sha}&name={name}` | Return the file as `application/octet-stream` with header `X-Content-SHA256`; 404 when absent or expired. Requires Execute Analysis on the project. |
@@ -325,6 +378,10 @@ The analysis publishes `mutation_score` (percent), the counts `mutation_total`, 
 (cd backend && mvn verify)
 python3 scripts/tests/test_normalize_mutation_report.py
 bash -n scripts/normalize-mutation-report.sh scripts/upload-mutation-report.sh
+python3 -m pip install 'defusedxml==0.7.1'
+python3 scripts/tests/test_check_jacoco_full_coverage.py
+# after mvn verify; a pull request must leave no line or branch of the backend uncovered
+python3 scripts/check_jacoco_full_coverage.py backend/target/site/jacoco/jacoco.xml
 ```
 
 ## Repository layout
