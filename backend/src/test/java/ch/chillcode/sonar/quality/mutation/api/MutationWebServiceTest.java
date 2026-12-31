@@ -115,7 +115,14 @@ class MutationWebServiceTest {
 
   @ParameterizedTest
   @ValueSource(
-      strings = {"download.json", "summary.json", "status.json", "badge.svg", "state_download.txt"})
+      strings = {
+        "download.json",
+        "summary.json",
+        "status.json",
+        "badge.svg",
+        "state_download.txt",
+        "legacy_inventory.json"
+      })
   void shipsAResponseExampleForEveryReadAction(String name) {
     assertNotNull(MutationWebService.example(name));
   }

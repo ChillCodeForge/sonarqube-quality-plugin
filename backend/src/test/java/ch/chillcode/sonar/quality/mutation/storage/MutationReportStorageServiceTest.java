@@ -240,7 +240,8 @@ class MutationReportStorageServiceTest {
   }
 
   @Test
-  void aProjectDirectoryThatCannotBeListedLeavesEveryReport(@TempDir Path tempDir) throws IOException {
+  void aProjectDirectoryThatCannotBeListedLeavesEveryReport(@TempDir Path tempDir)
+      throws IOException {
     MutationReportStorageService storage = new MutationReportStorageService(storageAt(tempDir, 1));
     store(storage, "my-project", "main");
     ageByDays(store(storage, "my-project", "pull-1"), 30);

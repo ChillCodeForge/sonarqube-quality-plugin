@@ -178,8 +178,7 @@ class MutationBranchQuotaTest {
   }
 
   @Test
-  void keepsOldBranchesThatAreNoPullRequestAndOtherProjects(@TempDir Path root)
-      throws IOException {
+  void keepsOldBranchesThatAreNoPullRequestAndOtherProjects(@TempDir Path root) throws IOException {
     MutationReportStorageService storage = storage(root, 8, 14);
     Path main = store(storage, "proj", "main");
     Path lookalike = store(storage, "proj", "pull-1-fix");
@@ -268,8 +267,7 @@ class MutationBranchQuotaTest {
   }
 
   @Test
-  void aFailingRemovalNeitherFailsTheUploadNorStopsTheSweep(@TempDir Path root)
-      throws IOException {
+  void aFailingRemovalNeitherFailsTheUploadNorStopsTheSweep(@TempDir Path root) throws IOException {
     MutationReportStorageService storage = storage(root, 8, 14);
     Path stuck = store(storage, "proj", "pull-1");
     Path next = store(storage, "proj", "pull-2");

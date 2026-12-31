@@ -7,6 +7,7 @@ import ch.chillcode.sonar.quality.mutation.parser.MutationReportAggregator;
 import ch.chillcode.sonar.quality.mutation.parser.MutationReportGuard;
 import ch.chillcode.sonar.quality.mutation.parser.MutationReportParser;
 import ch.chillcode.sonar.quality.mutation.parser.MutationReportRejectedException;
+import ch.chillcode.sonar.quality.mutation.storage.LegacyInventory;
 import ch.chillcode.sonar.quality.mutation.storage.MutationReportStorageService;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -235,6 +236,16 @@ public class MutationWebService implements WebService {
         .setDescription(DESC_PROJECT_KEY);
     stateDeleteAction.createParam(PARAM_BRANCH).setRequired(false).setDescription(DESC_BRANCH);
     stateDeleteAction.createParam(PARAM_NAME).setRequired(true).setDescription(DESC_STATE_NAME);
+
+    controller
+        .createAction("legacy_inventory")
+        .setDescription(
+            "List the report directories still in the layout of plugin 1.2.0 and older. Read-only:"
+                + " nothing is moved or removed. Requires the global 'Administer System'"
+                + " permission.")
+        .setSince("1.4")
+        .setResponseExample(example("legacy_inventory.json"))
+        .setHandler(this::handleLegacyInventory);
 
     controller.done();
   }
@@ -637,6 +648,31 @@ public class MutationWebService implements WebService {
           .prop(PROP_BRANCH, branch)
           .prop(PARAM_NAME, name)
           .endObject();
+    }
+  }
+
+  /** Directory names are the server's own data, so only a system administrator may list them. */
+  private void handleLegacyInventory(Request request, Response response) throws Exception {
+    if (!SystemAdminPermission.authorize(request.localConnector(), response)) {
+      return;
+    }
+    LegacyInventory.Result inventory = storage.legacyInventory();
+    try (JsonWriter json = response.newJsonWriter()) {
+      json.beginObject().prop("truncated", inventory.truncated()).name("directories").beginArray();
+      for (LegacyInventory.Entry entry : inventory.directories()) {
+        json.beginObject()
+            .prop("project", entry.project())
+            .prop(PROP_BRANCH, entry.branch())
+            .prop(PROP_STATUS, entry.status().name())
+            .prop("reportFiles", entry.reportFiles())
+            .prop("reportBytes", entry.reportBytes())
+            .prop(
+                "newestReportAt",
+                entry.newestReportAt() == null ? null : entry.newestReportAt().toString())
+            .prop("otherEntries", entry.otherEntries())
+            .endObject();
+      }
+      json.endArray().endObject();
     }
   }
 

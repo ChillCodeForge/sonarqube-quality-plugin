@@ -797,7 +797,7 @@ public class MutationReportStorageService {
   }
 
   /** The report files of a branch directory: its tool reports and a legacy single report. */
-  private static List<Path> reportFiles(Path branchDir) throws IOException {
+  static List<Path> reportFiles(Path branchDir) throws IOException {
     List<Path> files = new ArrayList<>(toolFiles(branchDir.resolve(TOOLS_DIR)));
     Path legacy = branchDir.resolve(FILE_NAME);
     if (Files.isRegularFile(legacy, LinkOption.NOFOLLOW_LINKS)) {
@@ -1117,6 +1117,11 @@ public class MutationReportStorageService {
         Files.delete(legacy);
       }
     }
+  }
+
+  /** The report directories still in the legacy layout, see {@link LegacyInventory}. */
+  public LegacyInventory.Result legacyInventory() throws IOException {
+    return LegacyInventory.of(storageRoot);
   }
 
   /** Deletes every tool report of the branch, the legacy one included. */

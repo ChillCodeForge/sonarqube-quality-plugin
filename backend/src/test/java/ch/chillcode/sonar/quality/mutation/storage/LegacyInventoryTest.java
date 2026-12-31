@@ -1,0 +1,172 @@
+package ch.chillcode.sonar.quality.mutation.storage;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.abort;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.stream.Stream;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mockito.MockedStatic;
+import org.sonar.api.config.Configuration;
+
+/** The read-only inventory of report directories left in the layout of plugin 1.2.0 (#113). */
+class LegacyInventoryTest {
+
+  @TempDir Path root;
+
+  private MutationReportStorageService storage() {
+    Configuration config = mock(Configuration.class);
+    when(config.get("chillcode.mutation.storage")).thenReturn(Optional.of(root.toString()));
+    return new MutationReportStorageService(config);
+  }
+
+  private Path file(String relative, String content) throws IOException {
+    Path file = root.resolve(relative);
+    Files.createDirectories(file.getParent());
+    return Files.writeString(file, content);
+  }
+
+  private static LegacyInventory.Entry entry(
+      LegacyInventory.Result result, String project, String branch) {
+    return result.directories().stream()
+        .filter(e -> e.project().equals(project) && String.valueOf(e.branch()).equals(branch))
+        .findFirst()
+        .orElseThrow();
+  }
+
+  @Test
+  void classifiesEveryDirectoryByWhatTheLayoutProves() throws IOException {
+    file("nutrition/ci_250-runtime/current.json.gz", "ab");
+    file("unknown/main/current.json.gz", "a");
+    file("proj/main/current.json.gz", "a");
+    file("@mutation-reports/proj/main/tools/pitest.json.gz", "new");
+
+    LegacyInventory.Result result = storage().legacyInventory();
+
+    assertEquals(
+        LegacyInventory.Status.NO_OWNER, entry(result, "nutrition", "ci_250-runtime").status());
+    assertEquals(LegacyInventory.Status.MOVES_ON_ACCESS, entry(result, "unknown", "main").status());
+    assertEquals(LegacyInventory.Status.SHADOWED, entry(result, "proj", "main").status());
+    assertEquals(3, result.directories().size());
+    assertFalse(result.truncated());
+  }
+
+  @Test
+  void countsReportsAndEverythingElseSeparately() throws IOException {
+    Path current = file("a_b/main/current.json.gz", "12");
+    Path tool = file("a_b/main/tools/pitest.json.gz", "345");
+    file("a_b/main/tools/notes.txt", "x");
+    file("a_b/main/stray", "x");
+    Files.setLastModifiedTime(current, FileTime.from(Instant.parse("2026-01-01T00:00:00Z")));
+    Files.setLastModifiedTime(tool, FileTime.from(Instant.parse("2026-02-01T00:00:00Z")));
+
+    LegacyInventory.Entry entry = entry(storage().legacyInventory(), "a_b", "main");
+
+    assertEquals(2, entry.reportFiles());
+    assertEquals(5, entry.reportBytes());
+    assertEquals(Instant.parse("2026-02-01T00:00:00Z"), entry.newestReportAt());
+    assertEquals(2, entry.otherEntries());
+  }
+
+  @Test
+  void listsAProjectDirectoryWithoutBranches() throws IOException {
+    Files.createDirectories(root.resolve("empty_one"));
+    file("top-level-file", "x");
+
+    LegacyInventory.Result result = storage().legacyInventory();
+
+    assertEquals(1, result.directories().size());
+    assertNull(result.directories().get(0).branch());
+    assertNull(result.directories().get(0).newestReportAt());
+  }
+
+  @Test
+  void changesNothingOnDisk() throws IOException {
+    file("proj/main/current.json.gz", "a");
+    file("a_b/main/current.json.gz", "a");
+    List<String> before = tree();
+
+    storage().legacyInventory();
+
+    assertEquals(before, tree());
+  }
+
+  private List<String> tree() throws IOException {
+    try (Stream<Path> paths = Files.walk(root)) {
+      return paths.map(path -> root.relativize(path).toString()).sorted().toList();
+    }
+  }
+
+  @Test
+  void stopsAtTheEntryLimitAndSaysSo() throws IOException {
+    for (int i = 0; i <= LegacyInventory.MAX_ENTRIES; i++) {
+      Files.createDirectories(root.resolve("p_" + i));
+    }
+
+    LegacyInventory.Result result = storage().legacyInventory();
+
+    assertEquals(LegacyInventory.MAX_ENTRIES, result.directories().size());
+    assertTrue(result.truncated());
+  }
+
+  @Test
+  void anUnreadableDirectoryIsReportedAndDoesNotHideTheOthers() throws IOException {
+    file("bad_one/main/current.json.gz", "a");
+    file("good_one/main/current.json.gz", "a");
+    MutationReportStorageService storage = storage();
+    Path bad = root.resolve("bad_one");
+
+    LegacyInventory.Result result;
+    try (MockedStatic<Files> ignored =
+        mockStatic(
+            Files.class,
+            invocation -> {
+              if ("list".equals(invocation.getMethod().getName())
+                  && bad.equals(invocation.getArgument(0))) {
+                throw new IOException("unreadable");
+              }
+              return invocation.callRealMethod();
+            })) {
+      result = storage.legacyInventory();
+    }
+
+    assertEquals(LegacyInventory.Status.UNREADABLE, entry(result, "bad_one", "null").status());
+    assertEquals(LegacyInventory.Status.NO_OWNER, entry(result, "good_one", "main").status());
+  }
+
+  @Test
+  void aLinkIsNamedButNeverFollowed(@TempDir Path outside) throws IOException {
+    Files.createDirectories(outside.resolve("main"));
+    try {
+      Files.createSymbolicLink(root.resolve("linked"), outside);
+    } catch (IOException | UnsupportedOperationException noLinks) {
+      abort("this host cannot create symbolic links");
+    }
+
+    LegacyInventory.Result result = storage().legacyInventory();
+
+    assertEquals(LegacyInventory.Status.LINK, entry(result, "linked", "null").status());
+    assertEquals(1, result.directories().size());
+  }
+
+  @Test
+  void aMissingStorageRootIsAnEmptyInventory() throws IOException {
+    MutationReportStorageService storage = storage();
+    Files.delete(root);
+
+    assertTrue(storage.legacyInventory().directories().isEmpty());
+  }
+}
