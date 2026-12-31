@@ -261,7 +261,7 @@ The web service reads `chillcode.mutation.maxToolsPerBranch` from the server con
 3. `summary` now reports only the newest tool's `totalMutants`.
 4. Run a branch analysis of the same branch (not a pull request, and without `sonar.chillcode.mutationReport`, which bypasses the stored reports) and read the measure `mutation_total`. The newest tool's count means the Compute Engine sees the setting; the sum of both means it uses the default. Then restore the setting and restart.
 
-**Upgrading:** two behaviours are new. The first upload of a project removes its pull request reports older than 14 days (set `chillcode.mutation.retention.prDays=0` before the upgrade to keep them), and an upload can answer 413 when a project already holds 64 report branches.
+**Upgrading:** two behaviours are new. Uploads now remove the project's pull request reports older than 14 days, at most 16 branches per upload and more when a full project needs room (legacy directories not moved yet are not touched); set `chillcode.mutation.retention.prDays=0` before the upgrade to keep them. And an upload that would open a new branch answers 413 when the project already holds 64 report branches.
 
 ## Mutation state (incremental runs)
 
