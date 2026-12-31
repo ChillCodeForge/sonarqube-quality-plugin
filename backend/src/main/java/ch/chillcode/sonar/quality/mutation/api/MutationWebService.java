@@ -23,6 +23,9 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
@@ -39,6 +42,7 @@ public class MutationWebService implements WebService {
   // constants keep the web-service description and the JSON responses in sync.
   static final String PARAM_PROJECT_KEY = "projectKey";
   static final String PARAM_BRANCH = "branch";
+  static final String PARAM_CLOSED_AT = "closedAt";
   static final String PARAM_REPORT = "report";
   static final String PARAM_NAME = "name";
   static final String PARAM_STATE = "state";
@@ -165,6 +169,29 @@ public class MutationWebService implements WebService {
         .setRequired(false)
         .setSince("1.2")
         .setDescription("Only this tool's report (default: every tool's)");
+
+    // Cleanup the CI triggers: only it knows whether a pull request is closed
+    NewAction closedAction =
+        controller
+            .createAction("delete_closed_pull_request")
+            .setDescription(
+                "Delete the mutation reports of a closed pull request, once it was closed and"
+                    + " last uploaded longer ago than chillcode.mutation.retention.prDays")
+            .setSince("1.4")
+            .setPost(true)
+            .setHandler(this::handleDeleteClosedPullRequest);
+
+    closedAction.createParam(PARAM_PROJECT_KEY).setRequired(true).setDescription(DESC_PROJECT_KEY);
+
+    closedAction
+        .createParam(PARAM_BRANCH)
+        .setRequired(true)
+        .setDescription("Pull request branch, pull-<n> or PR-<n>");
+
+    closedAction
+        .createParam(PARAM_CLOSED_AT)
+        .setRequired(true)
+        .setDescription("When the pull request was closed, such as 2026-12-01T10:00:00Z");
 
     // SVG badge (shields.io style) - SonarQube's own project badge
     // endpoint only accepts a fixed whitelist of core metrics and
@@ -507,6 +534,37 @@ public class MutationWebService implements WebService {
           .prop(PROP_PROJECT_KEY, projectKey)
           .prop(PROP_BRANCH, branch)
           .prop(PROP_TOOL, tool == null ? null : tool.toLowerCase(Locale.ROOT))
+          .endObject();
+    }
+  }
+
+  private void handleDeleteClosedPullRequest(Request request, Response response) throws Exception {
+    String projectKey = authorizedScanProject(request, response);
+    if (projectKey == null) {
+      return;
+    }
+    String branch = request.mandatoryParam(PARAM_BRANCH);
+    if (!MutationReportStorageService.isPullRequestBranch(branch)) {
+      writeText(response, 400, BAD_REQUEST + "branch must be pull-<n> or PR-<n>");
+      return;
+    }
+    Instant closedAt;
+    try {
+      closedAt = OffsetDateTime.parse(request.mandatoryParam(PARAM_CLOSED_AT)).toInstant();
+    } catch (DateTimeParseException e) {
+      writeText(
+          response, 400, BAD_REQUEST + "closedAt must be a time such as 2026-12-01T10:00:00Z");
+      return;
+    }
+
+    MutationReportStorageService.ClosedCleanup result =
+        storage.deleteClosedPullRequest(projectKey, branch, closedAt);
+
+    try (JsonWriter json = response.newJsonWriter()) {
+      json.beginObject()
+          .prop(PROP_STATUS, result.name().toLowerCase(Locale.ROOT))
+          .prop(PROP_PROJECT_KEY, projectKey)
+          .prop(PROP_BRANCH, branch)
           .endObject();
     }
   }

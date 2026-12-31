@@ -53,7 +53,6 @@ public class MutationReportStorageService {
   private long maxReportSize;
   private int prRetentionDays;
   private int maxBranchesPerProject;
-  private int prSweepBudget = PR_SWEEP_BUDGET;
   private int toolRetentionDays;
   private int maxToolsPerBranch;
   private long maxStateSize;
@@ -66,14 +65,11 @@ public class MutationReportStorageService {
 
   private static final String FILE_NAME = "current.json.gz";
 
-  /** Days a pull request branch keeps its reports after its newest upload, by default. */
+  /** Days the reports of a closed pull request are kept at least, by default. */
   static final int DEFAULT_PR_RETENTION_DAYS = 14;
 
   /** Most branches of one project that may hold reports, by default. */
   static final int DEFAULT_MAX_BRANCHES_PER_PROJECT = 64;
-
-  /** Most expired pull request branches one upload removes, so a sweep stays cheap. */
-  static final int PR_SWEEP_BUDGET = 16;
 
   private static final Pattern PR_BRANCH = Pattern.compile("(?i)(pull|pr)-\\d+");
   private static final String DEFAULT_ROOT = "/opt/sonarqube/mutation-reports";
@@ -208,11 +204,6 @@ public class MutationReportStorageService {
   /** Test seam: how many idle state files one upload may remove. */
   void setStateSweepBudget(int budget) {
     this.stateSweepBudget = budget;
-  }
-
-  /** Test seam: how many expired pull request branches one upload may remove. */
-  void setPrSweepBudget(int budget) {
-    this.prSweepBudget = budget;
   }
 
   /**
@@ -682,9 +673,7 @@ public class MutationReportStorageService {
    * without explicit name under this report's derived name, so a client that starts naming its tool
    * does not count twice.
    *
-   * <p>Under the project's lock, the project's expired pull request reports are removed first (see
-   * {@link #sweepPrReports}), then the branch cap is checked: a branch that holds no report yet is
-   * refused when {@code chillcode.mutation.maxBranchesPerProject} other branches hold one.
+   * <p>The branch cap is checked under the project's lock. A store removes no other branch.
    *
    * @throws IllegalArgumentException for an explicit tool name outside {@link #isValidTool}
    * @throws BranchLimitException when the report would open a branch beyond the project's cap
@@ -696,7 +685,6 @@ public class MutationReportStorageService {
     Path branchDir = branchDir(report.getProject(), report.getBranch());
     Path projectDir = branchDir.getParent();
     synchronized (projectLockOf(projectDir)) {
-      sweepPrReports(projectDir, branchDir);
       checkBranchLimit(projectDir, branchDir);
       synchronized (lockOf(branchDir)) {
         beforeToolLimitCheck(branchDir);
@@ -712,8 +700,8 @@ public class MutationReportStorageService {
 
   /**
    * Refuses a report that would give the project more than its cap of branches with reports. It
-   * removes nothing: a project far above the cap gets below it over several uploads, each with one
-   * sweep budget, while its existing branches stay writable.
+   * removes nothing: a project above the cap keeps its branches writable and gets below it only
+   * through {@code delete} or {@link #deleteClosedPullRequest}.
    */
   private void checkBranchLimit(Path projectDir, Path branchDir) throws IOException {
     if (!reportFiles(branchDir).isEmpty()) {
@@ -744,60 +732,60 @@ public class MutationReportStorageService {
     }
   }
 
-  /**
-   * Removes the reports of up to {@link #PR_SWEEP_BUDGET} of the project's pull request branches
-   * ({@code pull-<n>} or {@code PR-<n>}, in any case) whose newest report is older than {@code
-   * chillcode.mutation.retention.prDays} days ({@code 0} disables the removal). This is the only
-   * automatic removal of one upload, and a removal that fails uses up its share of the budget. Only
-   * this project's directory below {@link #REPORT_ROOT} is entered: other projects, legacy
-   * directories and state files are never touched, links are not followed, and neither is {@code
-   * inUse}, the branch being uploaded. A branch that cannot be checked or removed is logged and
-   * left; the upload goes on.
-   */
-  private void sweepPrReports(Path projectDir, Path inUse) {
-    if (prRetentionDays == 0) {
-      return;
-    }
-    long cutoff = clock.millis() - prRetentionDays * DAY_MILLIS;
-    int budget = prSweepBudget;
-    List<Path> branches;
-    try {
-      branches = branchDirs(projectDir);
-    } catch (IOException e) {
-      LOG.warn("Cannot sweep pull request reports of {}: {}", projectDir, e.toString());
-      return;
-    }
-    for (Path branchDir : branches) {
-      if (budget == 0) {
-        return;
-      }
-      if (branchDir.equals(inUse)
-          || !PR_BRANCH.matcher(branchDir.getFileName().toString()).matches()) {
-        continue;
-      }
-      synchronized (lockOf(branchDir)) {
-        try {
-          if (expired(reportFiles(branchDir), cutoff)) {
-            budget--;
-            deleteReportFiles(branchDir);
-            removeEmptyDirectories(branchDir);
-            LOG.info("Removed expired pull request mutation reports {}", branchDir);
-          }
-        } catch (IOException e) {
-          LOG.warn("Keeping pull request reports {}: {}", branchDir, e.toString());
-        }
-      }
-    }
+  /** True for the branch names SonarQube gives pull requests, in any case. */
+  public static boolean isPullRequestBranch(String branch) {
+    return PR_BRANCH.matcher(branch).matches();
   }
 
-  /** True iff there is a report and every one is older than {@code cutoff}. */
-  private static boolean expired(List<Path> reports, long cutoff) throws IOException {
-    for (Path report : reports) {
-      if (modified(report).toEpochMilli() >= cutoff) {
-        return false;
+  /** What {@link #deleteClosedPullRequest} did; only {@link #DELETED} removes anything. */
+  public enum ClosedCleanup {
+    DELETED,
+    NO_REPORT,
+    RECENT,
+    RETENTION_OFF
+  }
+
+  /**
+   * Removes the reports of a pull request the caller says was closed at {@code closedAt}. The
+   * plugin cannot know whether a pull request is open, so this call is its only evidence and
+   * nothing else removes reports by age. They stay unless both the closing and the newest report
+   * are older than {@code chillcode.mutation.retention.prDays} days ({@code 0} keeps everything).
+   * Only the current layout is entered: legacy directories, state files and linked branch
+   * directories are never touched.
+   */
+  public ClosedCleanup deleteClosedPullRequest(String projectKey, String branch, Instant closedAt)
+      throws IOException {
+    if (!isPullRequestBranch(branch)) {
+      throw new IllegalArgumentException("not a pull request branch: " + branch);
+    }
+    if (prRetentionDays == 0) {
+      return ClosedCleanup.RETENTION_OFF;
+    }
+    Instant cutoff = clock.instant().minusMillis(prRetentionDays * DAY_MILLIS);
+    Path branchDir = reportDir(projectKey, branch);
+    synchronized (projectLockOf(branchDir.getParent())) {
+      synchronized (lockOf(branchDir)) {
+        if (!Files.isDirectory(branchDir, LinkOption.NOFOLLOW_LINKS)) {
+          return ClosedCleanup.NO_REPORT;
+        }
+        List<Path> reports = reportFiles(branchDir);
+        if (reports.isEmpty()) {
+          return ClosedCleanup.NO_REPORT;
+        }
+        if (!closedAt.isBefore(cutoff)) {
+          return ClosedCleanup.RECENT;
+        }
+        for (Path report : reports) {
+          if (!modified(report).isBefore(cutoff)) {
+            return ClosedCleanup.RECENT;
+          }
+        }
+        deleteReportFiles(branchDir);
+        removeEmptyDirectories(branchDir);
+        LOG.info("Removed mutation reports of closed pull request {}", branchDir);
+        return ClosedCleanup.DELETED;
       }
     }
-    return !reports.isEmpty();
   }
 
   /** The real directories of a project report directory; links are left out. */
@@ -975,15 +963,18 @@ public class MutationReportStorageService {
    * @throws IllegalArgumentException for an empty, dot-only or over-long project key or branch
    */
   private Path branchDir(String projectKey, String branch) throws IOException {
-    Path dir =
-        storageRoot
-            .resolve(REPORT_ROOT)
-            .resolve(segment(projectKey, "project key"))
-            .resolve(segment(branch, "branch"));
+    Path dir = reportDir(projectKey, branch);
     if (ownsLegacyDirectory(projectKey) && ownsLegacyDirectory(branch)) {
       migrateLegacy(storageRoot.resolve(projectKey).resolve(branch), dir);
     }
     return dir;
+  }
+
+  private Path reportDir(String projectKey, String branch) {
+    return storageRoot
+        .resolve(REPORT_ROOT)
+        .resolve(segment(projectKey, "project key"))
+        .resolve(segment(branch, "branch"));
   }
 
   /**

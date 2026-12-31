@@ -518,7 +518,7 @@ class MutationToolReportsTest {
       setAge(file, 2 * DAY);
     }
 
-    storage.storeReport(parsed(PIT, "proj", "main"));
+    storage.deleteClosedPullRequest("proj", "pull-9", java.time.Instant.EPOCH);
 
     assertFalse(Files.exists(legacy));
     assertFalse(Files.exists(pit));

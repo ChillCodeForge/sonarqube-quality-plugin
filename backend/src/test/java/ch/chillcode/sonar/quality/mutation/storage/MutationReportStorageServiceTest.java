@@ -134,7 +134,7 @@ class MutationReportStorageServiceTest {
         java.nio.file.attribute.FileTime.fromMillis(
             System.currentTimeMillis() - 2L * 86400 * 1000));
 
-    store(storage, "my-project", "main");
+    storage.deleteClosedPullRequest("my-project", "pull-42", java.time.Instant.EPOCH);
 
     assertNull(storage.loadReport("my-project", "pull-42"));
   }

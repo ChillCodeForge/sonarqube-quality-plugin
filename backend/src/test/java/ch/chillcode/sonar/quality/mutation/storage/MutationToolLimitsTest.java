@@ -560,7 +560,9 @@ class MutationToolLimitsTest {
     Path dirName = oldToolWithFreshDecoy(storage, root, "pull-3", "tools/dir.json.gz/");
     Path legacyDir = oldToolWithFreshDecoy(storage, root, "pull-4", "current.json.gz/");
 
-    storage.storeReport(parsed(PIT, "proj", "main"));
+    for (int pull = 1; pull <= 4; pull++) {
+      storage.deleteClosedPullRequest("proj", "pull-" + pull, java.time.Instant.EPOCH);
+    }
 
     for (Path tool : List.of(other, badName, dirName, legacyDir)) {
       assertFalse(Files.exists(tool), tool.toString());

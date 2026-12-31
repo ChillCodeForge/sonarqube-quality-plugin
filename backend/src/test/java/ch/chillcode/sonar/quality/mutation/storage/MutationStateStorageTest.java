@@ -319,7 +319,7 @@ class MutationStateStorageTest {
       Files.setLastModifiedTime(storage.findState("proj", "pull-12", name), old);
     }
 
-    assertDoesNotThrow(() -> storage.storeReport(report("proj", "main")));
+    storage.deleteClosedPullRequest("proj", "pull-12", java.time.Instant.EPOCH);
 
     assertFalse(Files.exists(report));
     assertArrayEquals(

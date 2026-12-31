@@ -253,6 +253,51 @@ class MutationWebServiceTest {
     assertTrue(res2.body().contains("\"tool\":\"pitest\""));
   }
 
+  private static Request closedRequest(String branch, String closedAt) {
+    Request request = org.mockito.Mockito.mock(Request.class);
+    org.mockito.Mockito.when(request.localConnector())
+        .thenReturn(LocalConnectors.scanner("proj1", "development-standards"));
+    org.mockito.Mockito.when(request.mandatoryParam("projectKey")).thenReturn("proj1");
+    org.mockito.Mockito.when(request.mandatoryParam("branch")).thenReturn(branch);
+    org.mockito.Mockito.when(request.mandatoryParam("closedAt")).thenReturn(closedAt);
+    return request;
+  }
+
+  @Test
+  void deletesAClosedPullRequestOnlyForAScannerAndAValidRequest() throws Exception {
+    MutationReportStorageService storage =
+        org.mockito.Mockito.mock(MutationReportStorageService.class);
+    java.time.Instant closedAt = java.time.Instant.parse("2026-12-01T09:00:00Z");
+    org.mockito.Mockito.when(storage.deleteClosedPullRequest("proj1", "pull-7", closedAt))
+        .thenReturn(MutationReportStorageService.ClosedCleanup.DELETED);
+    MutationWebService service = new MutationWebService(new MutationReportParser(), storage);
+    WebService.Context context = new WebService.Context();
+    service.define(context);
+    WebService.Action action =
+        context.controller("api/chillcode_mutation").action("delete_closed_pull_request");
+    assertTrue(action.isPost());
+
+    Request unauthorized = closedRequest("pull-7", "2026-12-01T10:00:00+01:00");
+    org.mockito.Mockito.when(unauthorized.localConnector()).thenReturn(LocalConnectors.scanner());
+    RecordingResponse forbidden = new RecordingResponse();
+    action.handler().handle(unauthorized, forbidden);
+    assertEquals(403, forbidden.status());
+
+    for (Request bad :
+        new Request[] {
+          closedRequest("main", "2026-12-01T10:00:00Z"), closedRequest("pull-7", "yesterday")
+        }) {
+      RecordingResponse response = new RecordingResponse();
+      action.handler().handle(bad, response);
+      assertEquals(400, response.status());
+    }
+    org.mockito.Mockito.verifyNoInteractions(storage);
+
+    RecordingResponse deleted = new RecordingResponse();
+    action.handler().handle(closedRequest("pull-7", "2026-12-01T10:00:00+01:00"), deleted);
+    assertTrue(deleted.body().contains("\"status\":\"deleted\""), deleted.body());
+  }
+
   @Test
   void handlesDeleteAction() throws Exception {
     MutationReportStorageService storage =
