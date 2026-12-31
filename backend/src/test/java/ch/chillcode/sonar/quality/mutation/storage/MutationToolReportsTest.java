@@ -519,7 +519,7 @@ class MutationToolReportsTest {
       setAge(file, 2 * DAY);
     }
 
-    storage.cleanupOldPRReports();
+    storage.storeReport(parsed(PIT, "proj", "main"));
 
     assertFalse(Files.exists(legacy));
     assertFalse(Files.exists(pit));
@@ -534,7 +534,7 @@ class MutationToolReportsTest {
     storage.storeReport(parsed(MUTMUT_STRYKER, "proj", "pull-9"));
     setAge(pit, 2 * DAY);
 
-    storage.cleanupOldPRReports();
+    storage.storeReport(parsed(PIT, "proj", "main"));
 
     assertTrue(Files.exists(pit));
     assertNotNull(storage.loadReport("proj", "pull-9"));

@@ -52,6 +52,8 @@ public class MutationReportStorageService {
   private final ObjectMapper mapper;
   private long maxReportSize;
   private int prRetentionDays;
+  private int maxBranchesPerProject;
+  private int prSweepBudget = PR_SWEEP_BUDGET;
   private int toolRetentionDays;
   private int maxToolsPerBranch;
   private long maxStateSize;
@@ -63,7 +65,17 @@ public class MutationReportStorageService {
   private final Map<Path, Object> stateLocks = new ConcurrentHashMap<>();
 
   private static final String FILE_NAME = "current.json.gz";
-  private static final int REPORT_DEPTH = 3;
+
+  /** Days a pull request branch keeps its reports after its newest upload, by default. */
+  static final int DEFAULT_PR_RETENTION_DAYS = 14;
+
+  /** Most branches of one project that may hold reports, by default. */
+  static final int DEFAULT_MAX_BRANCHES_PER_PROJECT = 64;
+
+  /** Most expired pull request branches one upload removes, so a sweep stays cheap. */
+  static final int PR_SWEEP_BUDGET = 16;
+
+  private static final Pattern PR_BRANCH = Pattern.compile("(?i)(pull|pr)-\\d+");
   private static final String DEFAULT_ROOT = "/opt/sonarqube/mutation-reports";
   private static final long DEFAULT_MAX_REPORT_SIZE = 50L * 1024 * 1024; // 50MB
 
@@ -87,7 +99,8 @@ public class MutationReportStorageService {
     this.mapper = new ObjectMapper();
     this.mapper.registerModule(new JavaTimeModule());
     this.maxReportSize = DEFAULT_MAX_REPORT_SIZE;
-    this.prRetentionDays = 14;
+    this.prRetentionDays = DEFAULT_PR_RETENTION_DAYS;
+    this.maxBranchesPerProject = DEFAULT_MAX_BRANCHES_PER_PROJECT;
     this.toolRetentionDays = DEFAULT_TOOL_RETENTION_DAYS;
     this.maxToolsPerBranch = DEFAULT_MAX_TOOLS_PER_BRANCH;
     this.maxStateSize = DEFAULT_MAX_STATE_SIZE;
@@ -118,7 +131,22 @@ public class MutationReportStorageService {
       this.storageRoot = Path.of(config.get("chillcode.mutation.storage").orElse(DEFAULT_ROOT));
       this.maxReportSize =
           config.getLong("chillcode.mutation.maxReportSize").orElse(DEFAULT_MAX_REPORT_SIZE);
-      this.prRetentionDays = config.getInt("chillcode.mutation.retention.prDays").orElse(14);
+      this.prRetentionDays =
+          atLeast(
+              config
+                  .getInt("chillcode.mutation.retention.prDays")
+                  .orElse(DEFAULT_PR_RETENTION_DAYS),
+              0,
+              DEFAULT_PR_RETENTION_DAYS,
+              "chillcode.mutation.retention.prDays");
+      this.maxBranchesPerProject =
+          atLeast(
+              config
+                  .getInt("chillcode.mutation.maxBranchesPerProject")
+                  .orElse(DEFAULT_MAX_BRANCHES_PER_PROJECT),
+              1,
+              DEFAULT_MAX_BRANCHES_PER_PROJECT,
+              "chillcode.mutation.maxBranchesPerProject");
       this.toolRetentionDays =
           config.getInt("chillcode.mutation.toolRetentionDays").orElse(DEFAULT_TOOL_RETENTION_DAYS);
       this.maxToolsPerBranch =
@@ -180,6 +208,11 @@ public class MutationReportStorageService {
   /** Test seam: how many idle state files one upload may remove. */
   void setStateSweepBudget(int budget) {
     this.stateSweepBudget = budget;
+  }
+
+  /** Test seam: how many expired pull request branches one upload may remove. */
+  void setPrSweepBudget(int budget) {
+    this.prSweepBudget = budget;
   }
 
   /**
@@ -580,6 +613,14 @@ public class MutationReportStorageService {
   private final Object[] branchLocks =
       Stream.generate(Object::new).limit(BRANCH_LOCK_STRIPES).toArray();
 
+  /**
+   * The locks of the project report directories, striped like the branch locks. A store or delete
+   * takes its project lock before any branch lock, never the other way round, and the two kinds are
+   * separate arrays, so they cannot deadlock.
+   */
+  private final Object[] projectLocks =
+      Stream.generate(Object::new).limit(BRANCH_LOCK_STRIPES).toArray();
+
   /** One tool's stored report of a branch and when the server stored it. */
   public record ToolReport(String tool, NormalizedMutationReport report, Instant updatedAt) {}
 
@@ -641,17 +682,136 @@ public class MutationReportStorageService {
    * without explicit name under this report's derived name, so a client that starts naming its tool
    * does not count twice.
    *
+   * <p>Under the project's lock, the project's expired pull request reports are removed first (see
+   * {@link #sweepPrReports}), then the branch cap is checked: a branch that holds no report yet is
+   * refused when {@code chillcode.mutation.maxBranchesPerProject} other branches hold one.
+   *
    * @throws IllegalArgumentException for an explicit tool name outside {@link #isValidTool}
+   * @throws BranchLimitException when the report would open a branch beyond the project's cap
    */
   public Path storeReport(NormalizedMutationReport report, String tool) throws IOException {
     String derived = toolKeyOf(report);
     String key = resolveTool(tool, derived);
     ensureStorageDirectory();
     Path branchDir = branchDir(report.getProject(), report.getBranch());
-    synchronized (lockOf(branchDir)) {
-      beforeToolLimitCheck(branchDir);
-      checkToolLimit(branchDir, key, derived);
-      return writeToolReport(report, branchDir, key, derived);
+    Path projectDir = branchDir.getParent();
+    synchronized (projectLockOf(projectDir)) {
+      sweepPrReports(projectDir, branchDir);
+      checkBranchLimit(projectDir, branchDir);
+      synchronized (lockOf(branchDir)) {
+        beforeToolLimitCheck(branchDir);
+        checkToolLimit(branchDir, key, derived);
+        return writeToolReport(report, branchDir, key, derived);
+      }
+    }
+  }
+
+  private Object projectLockOf(Path projectDir) {
+    return projectLocks[Math.floorMod(projectDir.hashCode(), projectLocks.length)];
+  }
+
+  /** Refuses a report that would give the project more than its cap of branches with reports. */
+  private void checkBranchLimit(Path projectDir, Path branchDir) throws IOException {
+    if (!reportFiles(branchDir).isEmpty()) {
+      return;
+    }
+    int held = 0;
+    for (Path other : branchDirs(projectDir)) {
+      if (!reportFiles(other).isEmpty()) {
+        held++;
+      }
+    }
+    if (held >= maxBranchesPerProject) {
+      throw new BranchLimitException(
+          "the project already holds reports for the limit of "
+              + maxBranchesPerProject
+              + " branches (chillcode.mutation.maxBranchesPerProject); upload to an existing branch"
+              + " or delete one first");
+    }
+  }
+
+  /**
+   * Removes the reports of up to {@link #PR_SWEEP_BUDGET} of the project's pull request branches
+   * ({@code pull-<n>} or {@code PR-<n>}) whose newest report is older than {@code
+   * chillcode.mutation.retention.prDays} days ({@code 0} disables the removal). Only this project's
+   * directory below {@link #REPORT_ROOT} is entered: other projects, legacy directories and state
+   * files are never touched, links are not followed, and neither is {@code inUse}, the branch being
+   * uploaded. A branch that cannot be checked or removed is logged and left; the upload goes on.
+   */
+  private void sweepPrReports(Path projectDir, Path inUse) {
+    if (prRetentionDays == 0) {
+      return;
+    }
+    long cutoff = clock.millis() - prRetentionDays * DAY_MILLIS;
+    int budget = prSweepBudget;
+    List<Path> branches;
+    try {
+      branches = branchDirs(projectDir);
+    } catch (IOException e) {
+      LOG.warn("Cannot sweep pull request reports of {}: {}", projectDir, e.toString());
+      return;
+    }
+    for (Path branchDir : branches) {
+      if (budget == 0) {
+        return;
+      }
+      if (branchDir.equals(inUse)
+          || !PR_BRANCH.matcher(branchDir.getFileName().toString()).matches()) {
+        continue;
+      }
+      synchronized (lockOf(branchDir)) {
+        try {
+          if (expired(reportFiles(branchDir), cutoff)) {
+            budget--;
+            deleteBranch(branchDir);
+            LOG.info("Removed expired pull request mutation reports {}", branchDir);
+          }
+        } catch (IOException e) {
+          LOG.warn("Keeping pull request reports {}: {}", branchDir, e.toString());
+        }
+      }
+    }
+  }
+
+  /** True iff there is a report and every one is older than {@code cutoff}. */
+  private static boolean expired(List<Path> reports, long cutoff) throws IOException {
+    for (Path report : reports) {
+      if (modified(report).toEpochMilli() >= cutoff) {
+        return false;
+      }
+    }
+    return !reports.isEmpty();
+  }
+
+  /** The real directories of a project report directory; links are left out. */
+  private static List<Path> branchDirs(Path projectDir) throws IOException {
+    if (!Files.isDirectory(projectDir, LinkOption.NOFOLLOW_LINKS)) {
+      return List.of();
+    }
+    try (Stream<Path> entries = Files.list(projectDir)) {
+      return entries
+          .filter(entry -> Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS))
+          .sorted()
+          .toList();
+    }
+  }
+
+  /** The report files of a branch directory: its tool reports and a legacy single report. */
+  private static List<Path> reportFiles(Path branchDir) throws IOException {
+    List<Path> files = new ArrayList<>(toolFiles(branchDir.resolve(TOOLS_DIR)));
+    Path legacy = branchDir.resolve(FILE_NAME);
+    if (Files.isRegularFile(legacy, LinkOption.NOFOLLOW_LINKS)) {
+      files.add(legacy);
+    }
+    return files;
+  }
+
+  /** A store that would open a branch beyond the project's branch cap; nothing was stored. */
+  public static final class BranchLimitException extends IOException {
+    private static final long serialVersionUID = 1L;
+
+    public BranchLimitException(String message) {
+      super(message);
     }
   }
 
@@ -961,7 +1121,12 @@ public class MutationReportStorageService {
 
   /** Deletes every tool report of the branch, the legacy one included. */
   public void deleteReport(String projectKey, String branch) throws IOException {
-    deleteBranch(branchDir(projectKey, branch));
+    Path branchDir = branchDir(projectKey, branch);
+    synchronized (projectLockOf(branchDir.getParent())) {
+      synchronized (lockOf(branchDir)) {
+        deleteBranch(branchDir);
+      }
+    }
   }
 
   private static void deleteBranch(Path branchDir) throws IOException {
@@ -979,9 +1144,13 @@ public class MutationReportStorageService {
     }
     String key = tool.toLowerCase(Locale.ROOT);
     Path branchDir = branchDir(projectKey, branch);
-    Files.deleteIfExists(branchDir.resolve(TOOLS_DIR).resolve(key + REPORT_SUFFIX));
-    deleteLegacyOf(branchDir, key);
-    removeEmptyDirectories(branchDir);
+    synchronized (projectLockOf(branchDir.getParent())) {
+      synchronized (lockOf(branchDir)) {
+        Files.deleteIfExists(branchDir.resolve(TOOLS_DIR).resolve(key + REPORT_SUFFIX));
+        deleteLegacyOf(branchDir, key);
+        removeEmptyDirectories(branchDir);
+      }
+    }
   }
 
   private static void removeEmptyDirectories(Path branchDir) {
@@ -991,82 +1160,6 @@ public class MutationReportStorageService {
       } catch (IOException notEmpty) {
         return; // a directory that still holds something stays, and so do its parents
       }
-    }
-  }
-
-  /**
-   * Deletes every report of a pull request branch ({@code pull-<n>} or {@code PR-<n>}) whose newest
-   * tool report is older than the pull request retention, below {@link #REPORT_ROOT} and in legacy
-   * directories not moved yet. No other root whose name starts with {@code @} (mutation state, CI
-   * handoff) is entered.
-   */
-  public void cleanupOldPRReports() {
-    Map<Path, List<Path>> byBranch = new TreeMap<>();
-    try {
-      collectReports(storageRoot.resolve(REPORT_ROOT), byBranch);
-      collectReports(storageRoot, byBranch); // legacy directories not moved yet
-    } catch (IOException e) {
-      LOG.error("Failed to cleanup old PR reports", e);
-      return;
-    }
-    byBranch.forEach(this::checkAndDeleteOldPRReports);
-  }
-
-  /** Adds every report file below {@code base} to its branch directory. */
-  private static void collectReports(Path base, Map<Path, List<Path>> byBranch) throws IOException {
-    if (!Files.isDirectory(base)) {
-      return;
-    }
-    try (Stream<Path> paths = Files.walk(base, REPORT_DEPTH + 1)) {
-      paths
-          .filter(path -> isStoredReport(base, path))
-          .forEach(
-              path ->
-                  byBranch
-                      .computeIfAbsent(branchDirOf(base, path), d -> new ArrayList<>())
-                      .add(path));
-    }
-  }
-
-  /**
-   * A report file: {@code <project>/<branch>/current.json.gz} (legacy) or {@code
-   * <project>/<branch>/tools/<tool>.json.gz} below {@code base}, outside any {@code @} root.
-   */
-  private static boolean isStoredReport(Path base, Path path) {
-    Path relative = base.relativize(path);
-    if (relative.getNameCount() < REPORT_DEPTH || relative.getName(0).toString().startsWith("@")) {
-      return false;
-    }
-    if (relative.getNameCount() == REPORT_DEPTH) {
-      return FILE_NAME.equals(path.getFileName().toString())
-          && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS);
-    }
-    return TOOLS_DIR.equals(relative.getName(2).toString()) && isToolFile(path);
-  }
-
-  private static Path branchDirOf(Path base, Path report) {
-    Path parent = report.getParent();
-    return base.relativize(parent).getNameCount() == 2 ? parent : parent.getParent();
-  }
-
-  private void checkAndDeleteOldPRReports(Path branchDir, List<Path> reports) {
-    String branch = branchDir.getFileName().toString();
-    // Only clean up PR branches (format: pull-XXX or PR-XXX)
-    if (!branch.matches("(?i)pull-\\d+|pr-\\d+")) {
-      return;
-    }
-    try {
-      long newest = Long.MIN_VALUE;
-      for (Path report : reports) {
-        newest = Math.max(newest, Files.getLastModifiedTime(report).toMillis());
-      }
-      long cutoff = System.currentTimeMillis() - (prRetentionDays * DAY_MILLIS);
-      if (newest < cutoff) {
-        deleteBranch(branchDir);
-        LOG.info("Deleted old PR mutation reports: {}", branchDir);
-      }
-    } catch (IOException e) {
-      LOG.error("Failed to check/delete old PR reports: " + branchDir, e);
     }
   }
 }

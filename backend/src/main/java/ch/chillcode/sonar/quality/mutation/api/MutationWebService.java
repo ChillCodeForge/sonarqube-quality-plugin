@@ -336,7 +336,8 @@ public class MutationWebService implements WebService {
       }
     } catch (MutationReportRejectedException e) {
       reject(response, projectKey, branch, e.getMessage());
-    } catch (MutationReportStorageService.ToolLimitException e) {
+    } catch (MutationReportStorageService.ToolLimitException
+        | MutationReportStorageService.BranchLimitException e) {
       writeText(response, 413, "Payload Too Large: " + e.getMessage());
     } catch (IOException e) {
       writeText(response, 400, BAD_REQUEST + e.getMessage());

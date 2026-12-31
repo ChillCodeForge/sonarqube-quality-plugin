@@ -560,7 +560,7 @@ class MutationToolLimitsTest {
     Path dirName = oldToolWithFreshDecoy(storage, root, "pull-3", "tools/dir.json.gz/");
     Path legacyDir = oldToolWithFreshDecoy(storage, root, "pull-4", "current.json.gz/");
 
-    storage.cleanupOldPRReports();
+    storage.storeReport(parsed(PIT, "proj", "main"));
 
     for (Path tool : List.of(other, badName, dirName, legacyDir)) {
       assertFalse(Files.exists(tool), tool.toString());
@@ -583,7 +583,7 @@ class MutationToolLimitsTest {
     NormalizedMutationReport fresh = parsed(PIT, "_ci-handoff", "pull-3");
     Path real = storage.storeReport(fresh);
 
-    storage.cleanupOldPRReports();
+    storage.storeReport(parsed(PIT, "_ci-handoff", "main"));
 
     assertTrue(Files.exists(real));
     assertTrue(Files.exists(foreign));

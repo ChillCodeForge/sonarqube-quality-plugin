@@ -110,7 +110,6 @@ class MutationReportStorageServiceTest {
 
     assertNull(storage.loadReport("my-project", "main"));
     storage.deleteReport("my-project", "main");
-    storage.cleanupOldPRReports();
 
     assertFalse(Files.exists(root));
   }
@@ -135,7 +134,7 @@ class MutationReportStorageServiceTest {
         java.nio.file.attribute.FileTime.fromMillis(
             System.currentTimeMillis() - 2L * 86400 * 1000));
 
-    storage.cleanupOldPRReports();
+    store(storage, "my-project", "main");
 
     assertNull(storage.loadReport("my-project", "pull-42"));
   }
@@ -191,7 +190,7 @@ class MutationReportStorageServiceTest {
     ageByDays(store(storage, "my-project", "main"), 30);
     store(storage, "my-project", "PR-7");
 
-    storage.cleanupOldPRReports();
+    store(storage, "my-project", "develop");
 
     assertNotNull(storage.loadReport("my-project", "main"));
     assertNotNull(storage.loadReport("my-project", "PR-7"));
@@ -241,13 +240,18 @@ class MutationReportStorageServiceTest {
   }
 
   @Test
-  void aStorageTreeThatCannotBeWalkedLeavesEveryReport(@TempDir Path tempDir) throws IOException {
+  void aProjectDirectoryThatCannotBeListedLeavesEveryReport(@TempDir Path tempDir) throws IOException {
     MutationReportStorageService storage = new MutationReportStorageService(storageAt(tempDir, 1));
+    store(storage, "my-project", "main");
     ageByDays(store(storage, "my-project", "pull-1"), 30);
 
     try (MockedStatic<Files> ignored =
-        filesFailing("walk", tempDir.resolve("@mutation-reports"), new IOException("unreadable"))) {
-      assertDoesNotThrow(storage::cleanupOldPRReports);
+        filesFailing(
+            "list",
+            tempDir.resolve("@mutation-reports/my-project"),
+            new IOException("unreadable"))) {
+      // main already holds a report, so the branch cap needs no listing
+      assertDoesNotThrow(() -> store(storage, "my-project", "main"));
     }
     assertNotNull(storage.loadReport("my-project", "pull-1"));
   }
@@ -260,7 +264,7 @@ class MutationReportStorageServiceTest {
 
     try (MockedStatic<Files> ignored =
         filesFailing("getLastModifiedTime", report, new IOException("vanished"))) {
-      assertDoesNotThrow(storage::cleanupOldPRReports);
+      assertDoesNotThrow(() -> store(storage, "my-project", "main"));
     }
     assertNotNull(storage.loadReport("my-project", "pull-2"));
   }

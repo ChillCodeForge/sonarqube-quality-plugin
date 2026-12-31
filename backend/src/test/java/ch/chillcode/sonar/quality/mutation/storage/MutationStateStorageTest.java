@@ -319,7 +319,7 @@ class MutationStateStorageTest {
       Files.setLastModifiedTime(storage.findState("proj", "pull-12", name), old);
     }
 
-    assertDoesNotThrow(storage::cleanupOldPRReports);
+    assertDoesNotThrow(() -> storage.storeReport(report("proj", "main")));
 
     assertFalse(Files.exists(report));
     assertArrayEquals(
@@ -338,7 +338,7 @@ class MutationStateStorageTest {
     FileTime old = FileTime.fromMillis(System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000);
     Files.setLastModifiedTime(storage.findState("proj", "pull-12", "current.json.gz"), old);
 
-    storage.cleanupOldPRReports();
+    storage.storeReport(report("proj", "main"));
 
     assertTrue(Files.exists(report), "a fresh report stays although an old state file matches");
     assertNotNull(storage.findState("proj", "pull-12", "current.json.gz"));
