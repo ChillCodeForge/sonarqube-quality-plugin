@@ -203,6 +203,18 @@ class LegacyInventoryTest {
     assertEquals(1, opened.stream().filter(p -> root.equals(p.getParent())).count());
   }
 
+  // The listing order of projects is up to the file system, so one project alone holds the surplus.
+  @Test
+  void aProjectWithMoreBranchesThanFitTruncatesTheList() throws IOException {
+    file("a_b/a/current.json.gz", "x");
+    file("a_b/b/current.json.gz", "x");
+
+    LegacyInventory.Result result = LegacyInventory.of(root, 1);
+
+    assertTrue(result.truncated());
+    assertEquals(1, result.directories().size());
+  }
+
   @Test
   void anExactlyFullListIsNotTruncated() throws IOException {
     file("a_b/main/current.json.gz", "x");
